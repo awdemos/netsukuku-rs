@@ -436,8 +436,12 @@ impl Handle {
     ) -> Vec<(TypedValue, TupleNode)> {
         let deadline = timeout_exec.saturating_mul(self.config.replicate_deadline_multiplier);
         let start = Instant::now();
+        let my_pos = self.my_pos().positions().to_vec();
         let mut replicas = Vec::new();
         let mut exclude_tuple_list: Vec<TupleGNode> = Vec::new();
+        // Set once this node itself has answered: the hash target resolved to us, so we are
+        // replica #1 and every further iteration must route outward instead of re-electing us.
+        let mut exclude_my_gnode: Option<usize> = None;
         while (replicas.len() as u32) < q {
             let Some(remaining) = deadline.checked_sub(start.elapsed()) else {
                 tracing::debug!(
@@ -455,13 +459,25 @@ impl Handle {
                     Some(target.clone()),
                     request.clone(),
                     timeout_exec,
-                    None,
+                    exclude_my_gnode,
                     exclude_tuple_list.clone(),
                 ),
             )
             .await;
             match outcome {
                 Ok(Ok((response, respondant))) => {
+                    // A level-0 target answered by us comes back as the empty tuple; a deeper
+                    // target answered by us carries our full positions. Either way, exclude
+                    // every g-node of ours from the next iteration: the exclusion-list route
+                    // cannot express "self" (`convert_tuple_gnode` drops self entries as
+                    // non-`Visible`), so without this a node that is the closest participant
+                    // to the target re-elects its own — possibly empty, e.g. after a restart —
+                    // local store every iteration and the replica set can never fail over.
+                    let self_positions = respondant.positions().is_empty()
+                        || respondant.positions() == my_pos.as_slice();
+                    if self_positions {
+                        exclude_my_gnode = Some(self.topology().levels().saturating_sub(1));
+                    }
                     exclude_tuple_list.push(tuple_node_to_tuple_gnode(&respondant));
                     replicas.push((response, respondant));
                 }
@@ -1383,6 +1399,214 @@ mod bound_tests {
             elapsed <= deadline + timeout_exec,
             "replicate ran for {elapsed:?}, past its {deadline:?} deadline plus one attempt's \
              worth of overshoot slack"
+        );
+
+        cancel.cancel();
+        manager_task.await.unwrap();
+    }
+
+    /// A servant that answers every forwarded request inline with the echo payload and records
+    /// how many requests crossed the wire — the self-loop path never calls it, so the count
+    /// separates "answered locally" from "actually routed outward".
+    struct RemoteMarkerStub {
+        handle: std::sync::OnceLock<Handle>,
+        topology: Topology,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl PeersStub for RemoteMarkerStub {
+        fn forward_peer_message(
+            &self,
+            msg: PeerMessageForwarder,
+        ) -> futures::future::BoxFuture<'_, Result<(), StubCallError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let handle = self
+                .handle
+                .get()
+                .expect("handle set before first call")
+                .clone();
+            let respondant =
+                TupleNode::new(self.topology.clone(), vec![msg.pos]).expect("in range");
+            Box::pin(async move {
+                let _ = handle.get_request(msg.msg_id, respondant.clone()).await;
+                // Echo, like the locally-registered service — but only reachable requests get
+                // here, so a reply can only come from a node the search actually left.
+                let response = TypedValue::new("test.echo", b"remote".to_vec());
+                handle.set_response(msg.msg_id, response, respondant).await;
+                Ok(())
+            })
+        }
+        fn get_request(
+            &self,
+            _msg_id: i32,
+            _respondant: TupleNode,
+        ) -> futures::future::BoxFuture<'_, Result<TypedValue, GetRequestError>> {
+            unreachable!("not exercised by this test")
+        }
+        fn set_response(
+            &self,
+            _msg_id: i32,
+            _response: TypedValue,
+            _respondant: TupleNode,
+        ) -> futures::future::BoxFuture<'_, Result<(), StubCallError>> {
+            unreachable!("not exercised by this test")
+        }
+        fn set_refuse_message(
+            &self,
+            _msg_id: i32,
+            _refusal: Refusal,
+            _respondant: TupleNode,
+        ) -> futures::future::BoxFuture<'_, Result<(), StubCallError>> {
+            unreachable!("not exercised by this test")
+        }
+        fn set_redo_from_start(
+            &self,
+            _msg_id: i32,
+            _respondant: TupleNode,
+        ) -> futures::future::BoxFuture<'_, Result<(), StubCallError>> {
+            unreachable!("not exercised by this test")
+        }
+        fn set_next_destination(
+            &self,
+            _msg_id: i32,
+            _tuple: TupleGNode,
+        ) -> futures::future::BoxFuture<'_, Result<(), StubCallError>> {
+            unreachable!("not exercised by this test")
+        }
+        fn set_failure(
+            &self,
+            _msg_id: i32,
+            _tuple: TupleGNode,
+        ) -> futures::future::BoxFuture<'_, Result<(), StubCallError>> {
+            unreachable!("not exercised by this test")
+        }
+        fn set_non_participant(
+            &self,
+            _msg_id: i32,
+            _tuple: TupleGNode,
+        ) -> futures::future::BoxFuture<'_, Result<(), StubCallError>> {
+            unreachable!("not exercised by this test")
+        }
+        fn set_missing_optional_maps(
+            &self,
+            _msg_id: i32,
+        ) -> futures::future::BoxFuture<'_, Result<(), StubCallError>> {
+            unreachable!("not exercised by this test")
+        }
+        fn set_participant(
+            &self,
+            _p_id: ServiceId,
+            _tuple: TupleGNode,
+        ) -> futures::future::BoxFuture<'_, Result<(), StubCallError>> {
+            unreachable!("not exercised by this test")
+        }
+        fn give_participant_maps(
+            &self,
+            _maps: ParticipantSet,
+        ) -> futures::future::BoxFuture<'_, Result<(), StubCallError>> {
+            unreachable!("not exercised by this test")
+        }
+        fn ask_participant_maps(
+            &self,
+        ) -> futures::future::BoxFuture<'_, Result<ParticipantSet, StubCallError>> {
+            unreachable!("not exercised by this test")
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    struct MarkerGatewayEnv {
+        stub: Arc<RemoteMarkerStub>,
+    }
+
+    impl RoutingEnv for MarkerGatewayEnv {
+        fn gnode_exists(&self, _hc: HCoord) -> bool {
+            true
+        }
+        fn gateway(
+            &self,
+            _hc: HCoord,
+            _failed: Option<&Arc<dyn PeersStub>>,
+        ) -> Option<Arc<dyn PeersStub>> {
+            Some(self.stub.clone())
+        }
+        fn dial(&self, _n: &TupleNode) -> Option<Arc<dyn PeersStub>> {
+            None
+        }
+        fn nodes_in_my_group(&self, _level: usize) -> usize {
+            5
+        }
+        fn neighbors(&self) -> Vec<Arc<dyn PeersStub>> {
+            Vec::new()
+        }
+    }
+
+    /// Pins the self-failover fix: when the hash target resolves to the caller itself, the
+    /// first iteration is served locally; `replicate` must then exclude self and reach other
+    /// replicas for the rest of `q`. Before the fix, self's exclusion was dropped
+    /// (`convert_tuple_gnode` treats self entries as non-`Visible`) and self was re-elected
+    /// every iteration — a replica store that lost its record (e.g. after a restart) could
+    /// never fail over, so resolves returned empty while other replicas held the record.
+    #[tokio::test(start_paused = true)]
+    async fn replicate_escapes_self_to_reach_other_replicas_when_local_store_is_the_target() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let topology = Topology::new([50]).unwrap();
+        let stub = Arc::new(RemoteMarkerStub {
+            handle: std::sync::OnceLock::new(),
+            topology: topology.clone(),
+            calls: calls.clone(),
+        });
+        let env: Arc<dyn RoutingEnv> = Arc::new(MarkerGatewayEnv { stub: stub.clone() });
+        let my_pos = Naddr::new(topology.clone(), vec![7]).unwrap();
+        let my_positions = my_pos.positions().to_vec();
+        let (manager, handle) = Manager::new(
+            topology.clone(),
+            my_pos,
+            env,
+            Config::default(),
+            topology.levels(),
+        );
+        stub.handle
+            .set(handle.clone())
+            .expect("set once, before use");
+        let cancel = CancellationToken::new();
+        let manager_task = tokio::spawn(manager.run(cancel.child_token()));
+
+        let p_id = ServiceId::new(1);
+        handle.register(Arc::new(MandatoryEcho { id: p_id })).await;
+
+        // The target is our own position: we are the closest participant to it.
+        let target = TupleNode::new(topology.clone(), vec![7]).unwrap();
+        let request = TypedValue::new("test.echo", b"local".to_vec());
+        let q = 3;
+        let replicas = handle
+            .replicate(p_id, target, request, Duration::from_millis(500), q)
+            .await;
+
+        assert_eq!(
+            replicas.len(),
+            q as usize,
+            "self plus two remote replicas must fill q"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            q as usize - 1,
+            "exactly q-1 requests may cross the wire; the self-loop is served locally and \
+             must not be re-elected"
+        );
+        assert!(
+            replicas[0].1.positions().is_empty()
+                || replicas[0].1.positions() == my_positions.as_slice(),
+            "the first replica must be the local self answer (empty tuple at level 0, or our \
+             own positions for a deeper target), got {:?}",
+            replicas[0].1.positions()
+        );
+        assert!(
+            replicas[1..]
+                .iter()
+                .all(|(_, r)| r.positions() != my_positions.as_slice()),
+            "the remaining replicas must be remote respondents"
         );
 
         cancel.cancel();

@@ -8,6 +8,30 @@ released in lockstep, so they always share a version even when only some of them
 
 ### Fixed
 
+- **`ntk-peerservices`: `replicate` escapes a self-answering empty local store.** When the hash
+  target resolved to the caller itself, every iteration re-elected the caller: the respondent's
+  g-node goes through `convert_tuple_gnode`, which drops self entries as non-`Visible`, so the
+  exclusion list could never express "self". A replica whose store lost the record (an in-memory
+  ANDNA after a restart, say) therefore answered `q` empty self-replies and the replica set never
+  failed over — resolves returned empty while other replicas held the record. `replicate` now
+  counts a self answer as replica #1 and excludes every g-node of ours (`exclude_my_gnode`, which
+  the parameter was built for but nothing passed) from the next iteration. Pinned by
+  `replicate_escapes_self_to_reach_other_replicas_when_local_store_is_the_target`.
+- **`ntk-mesh`: the P2P VXLAN no longer learns, so rootless slirp4netns cannot poison its FDB.**
+  slirp4netns rewrites the outer source of inbound VXLAN frames to the guest gateway
+  (`10.0.2.100`); a learning VXLAN bound the peer's MACs to that bogus next-hop with the `self`
+  flag, looping all unicast back inside the container while broadcast (permanent entry for the
+  configured `remote`) kept working — discovery succeeded and every unicast RPC silently timed
+  out. The tunnel has exactly one configured remote and no multicast group, so `l2miss` flooding
+  to that remote is the correct forwarding and learning buys nothing; `create_vxlan` sets
+  `learning(false)`.
+- **`ntk-mesh`: each node's config now carries `node_key_path`.** The hardening series made
+  origin authentication mandatory for cross-node hostname registration (see 0.1.4), and the
+  shipped `ntkd.toml` copies provision a signing key — but `ntk-mesh`'s generated configs did not,
+  so every outbound ANDNA request went unsigned and remote replicas refused it: records only ever
+  landed on the registrar's own store and resolves from any other node returned empty. The key is
+  generated on first boot by `ntkd`'s existing `load_or_generate`.
+
 - **A relayed forwarder's `x_macron` wider than the origin tuple no longer reaches a
   release-fatal assert.** `make_tuple_gnode` is fatal when `x.level >= n.top()`, and a relayed
   forwarder whose search scope is wider than `n` could put such a hop in `forward_msg`'s
