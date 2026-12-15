@@ -12,8 +12,10 @@
 //! matching the scope `research/notes/06-rust-stack.md` calls for.
 
 use std::path::Path;
+use std::time::Duration;
 
 use ntk_common::Topology;
+use ntk_neighborhood::NeighborhoodTiming;
 
 /// The daemon's on-disk configuration: hierarchy shape, monitored interfaces, and RPC port.
 ///
@@ -64,6 +66,48 @@ pub struct NtkdConfig {
     /// authenticated".
     #[serde(default)]
     require_auth: bool,
+    /// Optional override of the neighborhood's discovery cadence (the `here_i_am` radar
+    /// interval and the exported-arc monitor interval). `None` (the default) reproduces
+    /// upstream's real constants — 60 s radar, 28-30 s arc monitor — via
+    /// [`NeighborhoodTiming::default`]. Lab/demo bring-up (e.g. `ntk-mesh`) sets millisecond
+    /// values so a two-node mesh converges in seconds instead of minutes; this is
+    /// [`ntk_neighborhood::NeighborhoodTiming`]'s own documented seam for "never sleep the real
+    /// cadence", surfaced here because it is a per-deployment knob like `port`, not a
+    /// test-only backdoor.
+    #[serde(default)]
+    neighborhood_timing: Option<NeighborhoodTimingConfig>,
+    /// Optional authoritative g-node position (innermost level first) pinning this identity to
+    /// a known address instead of bootstrapping as its own network-of-one. `None` (the default)
+    /// is the production negotiated path. Setting it is a *freeze* (mirrors
+    /// [`crate::node::lifecycle::NodeInputs::initial_position`]): the position is never
+    /// renegotiated, which is what lets a multi-node lab/demo mesh (`ntk-mesh`) form real arcs
+    /// and routes without exercising the still-unfinished network-merge path that the `None`
+    /// default would have to negotiate the first time two identities meet.
+    #[serde(default)]
+    initial_position: Option<Vec<u32>>,
+    /// Optional shared hooking-network id. Several identities carrying the *same* `network_id`
+    /// start as members of one pre-formed network rather than several network-of-ones that only
+    /// meet afterwards (mirrors [`crate::node::lifecycle::NodeInputs::preformed`]: the position
+    /// stays negotiable, `migrate` is never blocked). This is what makes two hosts running
+    /// `ntk-mesh` join into ONE hooking network — without it each host boots a network-of-one
+    /// and `decide_merge` loops declining forever, so ANDNA records never replicate across
+    /// hosts. Requires `initial_position` (a shared network needs a known position per member);
+    /// [`crate::node::transport::start`] rejects the combination otherwise. `None` (the
+    /// default) keeps production behaviour: every identity mints its own `random_i64`.
+    #[serde(default)]
+    network_id: Option<i64>,
+}
+
+/// Millisecond-scale [`NeighborhoodTiming`] override, as written on disk. Plain `u64` millis
+/// (not `Duration`) because TOML has no duration type; [`NtkdConfig::neighborhood_timing`]
+/// does the conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub struct NeighborhoodTimingConfig {
+    /// Interval between `here_i_am` radar broadcasts on a monitored NIC, in ms.
+    radar_interval_ms: u64,
+    /// Inclusive `[min, max]` range, in ms, for an exported arc's monitor tick.
+    arc_monitor_min_ms: u64,
+    arc_monitor_max_ms: u64,
 }
 
 impl NtkdConfig {
@@ -144,6 +188,32 @@ impl NtkdConfig {
     /// Whether inbound RPCs lacking a valid authentication block must be rejected.
     pub fn require_auth(&self) -> bool {
         self.require_auth
+    }
+
+    /// The neighborhood's discovery timing: [`NtkdConfig::neighborhood_timing`]'s override when
+    /// configured, otherwise [`NeighborhoodTiming::default`]'s production cadence.
+    pub fn neighborhood_timing(&self) -> NeighborhoodTiming {
+        match self.neighborhood_timing {
+            Some(t) => NeighborhoodTiming {
+                radar_interval: Duration::from_millis(t.radar_interval_ms),
+                arc_monitor_interval: (
+                    Duration::from_millis(t.arc_monitor_min_ms),
+                    Duration::from_millis(t.arc_monitor_max_ms),
+                ),
+            },
+            None => NeighborhoodTiming::default(),
+        }
+    }
+
+    /// This identity's authoritative g-node position, if pinned via config (`None` => negotiate).
+    pub fn initial_position(&self) -> Option<Vec<u32>> {
+        self.initial_position.clone()
+    }
+
+    /// The shared hooking-network id, if this identity joins a pre-formed network via config
+    /// (`None` => mint a fresh `random_i64`, production behaviour).
+    pub fn network_id(&self) -> Option<i64> {
+        self.network_id
     }
 }
 
@@ -309,5 +379,73 @@ mod tests {
                 crate::kernel::addressing::AddressingError::TopologyTooWide { .. }
             )
         ));
+    }
+
+    /// The vanilla-reference default: a config that never mentions discovery timing keeps
+    /// upstream's real 60 s / 28-30 s cadence.
+    #[test]
+    fn neighborhood_timing_defaults_to_production_cadence() {
+        let config = NtkdConfig::from_str(VALID).expect("valid config parses");
+        let timing = config.neighborhood_timing();
+        assert_eq!(timing.radar_interval, Duration::from_millis(60_000));
+        assert_eq!(
+            timing.arc_monitor_interval,
+            (Duration::from_millis(28_000), Duration::from_millis(30_000))
+        );
+    }
+
+    /// A lab/demo config shortens the cadence to milliseconds so a mesh converges in seconds.
+    #[test]
+    fn neighborhood_timing_overrides_parse_to_millis() {
+        let text = r#"
+            gsizes = [4, 2, 2, 2]
+            nics = ["eth0"]
+            port = 269
+            [neighborhood_timing]
+            radar_interval_ms = 200
+            arc_monitor_min_ms = 20
+            arc_monitor_max_ms = 40
+        "#;
+        let config = NtkdConfig::from_str(text).expect("timing override parses");
+        let timing = config.neighborhood_timing();
+        assert_eq!(timing.radar_interval, Duration::from_millis(200));
+        assert_eq!(
+            timing.arc_monitor_interval,
+            (Duration::from_millis(20), Duration::from_millis(40))
+        );
+    }
+
+    /// `initial_position` is opt-in: absent => the negotiated path, present => a frozen address.
+    #[test]
+    fn initial_position_defaults_to_none_and_parses_when_present() {
+        let config = NtkdConfig::from_str(VALID).expect("valid config parses");
+        assert_eq!(config.initial_position(), None);
+        let text = r#"
+            gsizes = [4, 2, 2, 2]
+            nics = ["eth0"]
+            port = 269
+            initial_position = [1, 0, 0, 0]
+        "#;
+        let config = NtkdConfig::from_str(text).expect("initial_position parses");
+        assert_eq!(config.initial_position(), Some(vec![1, 0, 0, 0]));
+    }
+
+    /// `network_id` is opt-in (production mints `random_i64`) and pairs with `initial_position`
+    /// to express a pre-formed shared network; `transport::start` is what rejects the pair being
+    /// half-set.
+    #[test]
+    fn network_id_defaults_to_none_and_parses_when_present() {
+        let config = NtkdConfig::from_str(VALID).expect("valid config parses");
+        assert_eq!(config.network_id(), None);
+        let text = r#"
+            gsizes = [4, 2, 2, 2]
+            nics = ["eth0"]
+            port = 269
+            initial_position = [2, 0, 0, 0]
+            network_id = -4721993112345678901
+        "#;
+        let config = NtkdConfig::from_str(text).expect("network_id parses");
+        assert_eq!(config.network_id(), Some(-4721993112345678901));
+        assert_eq!(config.initial_position(), Some(vec![2, 0, 0, 0]));
     }
 }

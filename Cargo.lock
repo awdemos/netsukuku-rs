@@ -990,6 +990,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ntk-mesh"
+version = "0.1.9"
+dependencies = [
+ "anyhow",
+ "clap",
+ "futures",
+ "nix 0.32.0",
+ "ntkd",
+ "rtnetlink",
+ "tokio",
+]
+
+[[package]]
 name = "ntk-neighborhood"
 version = "0.1.9"
 dependencies = [

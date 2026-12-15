@@ -1,0 +1,29 @@
+[package]
+name = "ntk-mesh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Rootless multi-node netsukuku mesh bring-up: N real ntkd daemons in isolated network namespaces over one bridge+veth, each with a status socket to drive with the ntkd CLI."
+keywords = ["netsukuku", "mesh", "netns", "demo"]
+categories = ["network-programming", "development-tools"]
+
+[lints]
+workspace = true
+
+[dependencies]
+# The whole point: run the real daemon (`supervisor::run`) per node, not a re-implementation.
+ntkd.workspace = true
+# Raw netlink for the two link primitives the daemon deliberately has no API for (veth/bridge
+# creation, moving an interface into a namespace) and for bringing a fresh namespace's devices
+# up — the same technique `crates/ntkd/tests/netns/mod.rs` uses, kept tool-local so this does
+# not restructure the daemon crate.
+rtnetlink.workspace = true
+futures.workspace = true
+# `unshare(CLONE_NEWNET)` per node, on a pinned thread — one namespace per daemon.
+nix = { workspace = true, features = ["sched"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "signal", "net", "io-util", "time", "sync"] }
+anyhow.workspace = true
+clap = { workspace = true, features = ["derive"] }

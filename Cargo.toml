@@ -28,6 +28,10 @@ ntk-peerservices = { path = "crates/ntk-peerservices", version = "0.1.9" }
 ntk-hooking = { path = "crates/ntk-hooking", version = "0.1.9" }
 ntk-coordinator = { path = "crates/ntk-coordinator", version = "0.1.9" }
 ntk-andna = { path = "crates/ntk-andna", version = "0.1.9" }
+# The composition root, as a library dependency: `ntk-mesh` (and anything else that wants to
+# embed a whole running node rather than one module) drives `ntkd::node::supervisor::run` — the
+# same production entry point `ntkd run` uses — instead of re-composing the node itself.
+ntkd = { path = "crates/ntkd", version = "0.1.9" }
 
 tokio = "1.53"
 tokio-util = "0.7"

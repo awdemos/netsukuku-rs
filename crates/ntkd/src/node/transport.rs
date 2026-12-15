@@ -12,7 +12,7 @@ use std::io;
 use std::sync::Arc;
 
 use ntk_neighborhood::{
-    IcmpRttProbe, LocalNic, NeighborhoodConfig, NeighborhoodRpcHandler, NeighborhoodTiming, NodeId,
+    IcmpRttProbe, LocalNic, NeighborhoodConfig, NeighborhoodRpcHandler, NodeId,
 };
 use ntk_netlink::RealNetlink;
 use ntk_rpc::{RpcError, TcpServer, UdpBroadcaster};
@@ -139,7 +139,7 @@ pub async fn start(
             kernel: RealNetlink::new()?,
         }),
         rtt_probe: Arc::new(IcmpRttProbe),
-        timing: NeighborhoodTiming::default(),
+        timing: config.neighborhood_timing(),
         new_linklocal_address: linklocal_allocator(my_id),
         signing_key,
         require_auth: config.require_auth(),
@@ -160,6 +160,24 @@ pub async fn start(
     }
 
     let routing_kernel = Arc::new(RealNetlink::new()?);
+    // A config `network_id` only means something alongside a pinned position: a shared network
+    // needs one known address per member. `run` rejects both `initial_position` and `preformed`,
+    // so the two config fields collapse into exactly one of the two knobs here.
+    let (initial_position, preformed) = match (config.initial_position(), config.network_id()) {
+        (Some(position), Some(network_id)) => (
+            None,
+            Some(lifecycle::PreformedNetwork {
+                network_id,
+                position,
+            }),
+        ),
+        (None, Some(network_id)) => {
+            anyhow::bail!(
+                "config network_id = {network_id} requires initial_position: a shared hooking network needs a pinned position per member"
+            )
+        }
+        (position, None) => (position, None),
+    };
     let started = lifecycle::run(
         NodeInputs {
             config: config.clone(),
@@ -168,8 +186,8 @@ pub async fn start(
             links,
             routing_kernel,
             dialer: Arc::new(TcpDialer::default()),
-            initial_position: None,
-            preformed: None,
+            initial_position,
+            preformed,
             my_id,
         },
         tasks,
