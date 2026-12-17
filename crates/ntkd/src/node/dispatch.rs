@@ -643,6 +643,7 @@ mod tests {
                 timing: ntk_neighborhood::NeighborhoodTiming::default(),
                 new_linklocal_address: Box::new(|| "10.0.0.1".to_owned()),
                 signing_key: None,
+                noise_static: None,
                 require_auth: false,
             },
             CancellationToken::new(),

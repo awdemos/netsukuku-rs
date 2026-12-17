@@ -176,6 +176,10 @@ pub async fn spawn(
     // origin-auth requests (`ntk_peerservices::Handle::with_signing_key`). `None` leaves
     // every outbound `PeerMessageForwarder::auth` unset, exactly today's wire shape.
     signing_key: Option<ntk_proto::hybrid::HybridSigningKey>,
+    // This node's X25519 Noise static public key when transport encryption is
+    // enabled; declared in origin-auth `Auth.noise_static`. `None` (default)
+    // leaves the field empty.
+    noise_static: Option<[u8; 32]>,
     // `NtkdConfig::require_auth` — gates this generation's servant-side origin-auth
     // enforcement (`ntk_peerservices::Config::require_auth`).
     require_auth: bool,
@@ -211,6 +215,10 @@ pub async fn spawn(
     );
     let peers = match signing_key {
         Some(key) => peers.with_signing_key(key),
+        None => peers,
+    };
+    let peers = match noise_static {
+        Some(key) => peers.with_noise_static(key),
         None => peers,
     };
     tasks.spawn(peers_manager.run(cancel.child_token()));

@@ -298,6 +298,7 @@ async fn spawn_node(idx: u32, domains: &[&str], medium: &Arc<Medium>) -> SimNode
         },
         new_linklocal_address: addr_allocator(idx),
         signing_key: None,
+        noise_static: None,
         require_auth: false,
     };
 
@@ -1024,6 +1025,7 @@ async fn spawn_real_node(
         },
         new_linklocal_address: linklocal_allocator(my_id),
         signing_key: None,
+        noise_static: None,
         require_auth: false,
     };
     let (neighborhood, neighborhood_join) =
@@ -1557,6 +1559,7 @@ async fn spawn_real_negotiating_node(
         },
         new_linklocal_address: linklocal_allocator(my_id),
         signing_key: None,
+        noise_static: None,
         require_auth: false,
     };
     let (neighborhood, neighborhood_join) =

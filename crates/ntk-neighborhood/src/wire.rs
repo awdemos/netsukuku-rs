@@ -153,14 +153,16 @@ pub(crate) fn sign_call(
     sequence: &AtomicU64,
     method: &str,
     call: &MethodCall,
+    noise_static: Option<[u8; 32]>,
 ) -> Option<Auth> {
     let key = key?;
     let next = sequence.fetch_add(1, Ordering::Relaxed) + 1;
-    Some(ntk_proto::auth::sign(
+    Some(ntk_proto::auth::sign_with_noise(
         key,
         next,
         method,
         &call.encode_to_vec(),
+        noise_static,
     ))
 }
 
@@ -212,7 +214,7 @@ mod tests {
     fn sign_call_with_no_signing_key_produces_no_auth_and_does_not_touch_the_sequence_counter() {
         let sequence = AtomicU64::new(0);
         let call = sample_call();
-        assert_eq!(sign_call(None, &sequence, METHOD_NOP, &call), None);
+        assert_eq!(sign_call(None, &sequence, METHOD_NOP, &call, None), None);
         assert_eq!(sequence.load(Ordering::Relaxed), 0);
     }
 
@@ -233,7 +235,7 @@ mod tests {
             METHOD_NOP,
         ] {
             let sequence = AtomicU64::new(0);
-            let auth = sign_call(Some(&signing_key), &sequence, method, &call)
+            let auth = sign_call(Some(&signing_key), &sequence, method, &call, None)
                 .expect("a configured signing key must produce an Auth block");
             assert_eq!(auth.sequence, 1);
             let verified = verify_auth(Some(&auth), method, &call.encode_to_vec())
@@ -252,7 +254,7 @@ mod tests {
         let signing_key = key(2);
         let sequence = AtomicU64::new(0);
         let call = sample_call();
-        let auth = sign_call(Some(&signing_key), &sequence, METHOD_HERE_I_AM, &call).unwrap();
+        let auth = sign_call(Some(&signing_key), &sequence, METHOD_HERE_I_AM, &call, None).unwrap();
         let error = verify_auth(Some(&auth), METHOD_REQUEST_ARC, &call.encode_to_vec())
             .expect_err("a here_i_am signature must not verify as a request_arc signature");
         assert_eq!(error.domain, ErrorDomain::Deserialize as i32);

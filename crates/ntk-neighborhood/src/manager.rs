@@ -84,6 +84,11 @@ pub struct NeighborhoodConfig<K> {
     /// (`crates/ntkd/src/kernel/config.rs`'s `NtkdConfig::node_key_path` vs `andna_key_path`
     /// doc): this one proves transport identity, not hostname ownership.
     pub signing_key: Option<HybridSigningKey>,
+    /// This node's X25519 Noise static *public* key, declared in `Auth.noise_static`
+    /// on every signed outbound call when transport encryption is enabled. Purely
+    /// declarative attestation (the signature does not cover it); `None` (the default)
+    /// leaves the field empty, exactly as before the setting existed.
+    pub noise_static: Option<[u8; 32]>,
     /// Reject inbound neighbourhood calls that carry no valid, verified `ntk_proto::auth`
     /// block — see `Manager::authenticate`'s doc for exactly what this gates. Defaults to
     /// `false` (matching [`crate::NeighborhoodConfig::signing_key`]'s own default), the only
@@ -449,6 +454,7 @@ pub struct Manager<K> {
     /// `StdArc`-wrapped so it can be cheaply cloned into the background tasks that also sign
     /// outbound calls independently of the command loop (`RadarContext`/`ArcMonitorContext`).
     signing_key: Option<StdArc<HybridSigningKey>>,
+    noise_static: Option<[u8; 32]>,
     /// The single monotonic sequence counter every signed outbound call (actor-inline or
     /// background-task) draws its `ntk_proto::v1::Auth::sequence` from — see
     /// [`wire::sign_call`]'s doc for why it must be shared rather than per-call-site. `StdArc`
@@ -626,6 +632,7 @@ where
             events_tx: events_tx.clone(),
             tasks: JoinSet::new(),
             signing_key: config.signing_key.map(StdArc::new),
+            noise_static: config.noise_static,
             sequence_counter: StdArc::new(AtomicU64::new(initial_sequence())),
             sequence_guard: SequenceGuard::new(),
             require_auth: config.require_auth,
@@ -1007,6 +1014,7 @@ where
             stub_factory: self.stub_factory.clone(),
             timing: self.timing.clone(),
             signing_key: self.signing_key.clone(),
+            noise_static: self.noise_static,
             sequence_counter: self.sequence_counter.clone(),
         };
         self.tasks.spawn(run_radar(ctx, cancel));
@@ -1185,6 +1193,7 @@ where
             &self.sequence_counter,
             wire::METHOD_REQUEST_ARC,
             &call,
+            self.noise_static,
         );
         let broadcaster = self.stub_factory.broadcast(&received_on_dev);
         if let Err(error) = broadcaster
@@ -1321,6 +1330,7 @@ where
         );
         let commands = self.self_tx.clone();
         let signing_key = self.signing_key.clone();
+        let noise_static = self.noise_static;
         let sequence_counter = self.sequence_counter.clone();
         tracing::debug!(
             mac = %arc_snapshot.neighbour_mac, can_i,
@@ -1335,6 +1345,7 @@ where
                 &sequence_counter,
                 wire::METHOD_CAN_YOU_EXPORT,
                 &call,
+                noise_static,
             );
             let reply = unicast
                 .call_authenticated(caller, wire::default_identity_marker(), call, auth)
@@ -1621,6 +1632,7 @@ where
                 &self.sequence_counter,
                 wire::METHOD_REMOVE_ARC,
                 &call,
+                self.noise_static,
             );
             let broadcaster = self.stub_factory.broadcast(&entry.arc.my_dev);
             let _ = broadcaster
@@ -1714,6 +1726,7 @@ where
             timing: self.timing.clone(),
             commands: self.self_tx.clone(),
             signing_key: self.signing_key.clone(),
+            noise_static: self.noise_static,
             sequence_counter: self.sequence_counter.clone(),
         };
         tracing::debug!(
@@ -1798,6 +1811,7 @@ struct RadarContext {
     stub_factory: StdArc<dyn NeighborhoodStubFactory>,
     timing: NeighborhoodTiming,
     signing_key: Option<StdArc<HybridSigningKey>>,
+    noise_static: Option<[u8; 32]>,
     sequence_counter: StdArc<AtomicU64>,
 }
 
@@ -1820,6 +1834,7 @@ async fn run_radar(ctx: RadarContext, cancel: CancellationToken) {
             &ctx.sequence_counter,
             wire::METHOD_HERE_I_AM,
             &call,
+            ctx.noise_static,
         );
         let broadcaster = ctx.stub_factory.broadcast(&ctx.dev);
         if let Err(error) = broadcaster
@@ -1847,6 +1862,7 @@ struct ArcMonitorContext {
     timing: NeighborhoodTiming,
     commands: mpsc::UnboundedSender<Command>,
     signing_key: Option<StdArc<HybridSigningKey>>,
+    noise_static: Option<[u8; 32]>,
     sequence_counter: StdArc<AtomicU64>,
 }
 
@@ -1887,6 +1903,7 @@ async fn run_arc_monitor(ctx: ArcMonitorContext, cancel: CancellationToken) {
             &ctx.sequence_counter,
             wire::METHOD_NOP,
             &nop_call,
+            ctx.noise_static,
         );
         let nop_result = unicast
             .notify_authenticated(caller, wire::default_identity_marker(), nop_call, auth)
@@ -1973,6 +1990,7 @@ async fn run_arc_confirmation(ctx: ArcMonitorContext, cancel: CancellationToken)
             &ctx.sequence_counter,
             wire::METHOD_NOP,
             &nop_call,
+            ctx.noise_static,
         );
         tracing::debug!(
             my_id = ?ctx.my_id, mac = %ctx.key, ticks,
@@ -2154,6 +2172,7 @@ mod tests {
             events_tx,
             tasks: JoinSet::new(),
             signing_key: None,
+            noise_static: None,
             sequence_counter: StdArc::new(AtomicU64::new(0)),
             sequence_guard: SequenceGuard::new(),
             require_auth: false,
@@ -3391,6 +3410,7 @@ mod tests {
             events_tx,
             tasks: JoinSet::new(),
             signing_key: None,
+            noise_static: None,
             sequence_counter: StdArc::new(AtomicU64::new(0)),
             sequence_guard: SequenceGuard::new(),
             require_auth: false,
@@ -3721,6 +3741,7 @@ mod tests {
             timing: timing.clone(),
             new_linklocal_address: Box::new(|| "169.254.0.1".to_owned()),
             signing_key: None,
+            noise_static: None,
             require_auth: false,
         };
         let y_config = NeighborhoodConfig {
@@ -3741,6 +3762,7 @@ mod tests {
             timing: timing.clone(),
             new_linklocal_address: Box::new(|| "169.254.0.2".to_owned()),
             signing_key: None,
+            noise_static: None,
             require_auth: false,
         };
 
@@ -3836,6 +3858,7 @@ mod tests {
             timing: timing.clone(),
             new_linklocal_address: Box::new(|| "169.254.2.1".to_owned()),
             signing_key: None,
+            noise_static: None,
             require_auth: false,
         };
         let y_config = NeighborhoodConfig {
@@ -3856,6 +3879,7 @@ mod tests {
             timing: timing.clone(),
             new_linklocal_address: Box::new(|| "169.254.2.2".to_owned()),
             signing_key: None,
+            noise_static: None,
             require_auth: false,
         };
 
@@ -4003,6 +4027,7 @@ mod tests {
             timing: fast_timing(),
             commands,
             signing_key: None,
+            noise_static: None,
             sequence_counter: StdArc::new(AtomicU64::new(0)),
         };
         let cancel = CancellationToken::new();
@@ -4124,6 +4149,7 @@ mod tests {
             timing: fast_timing(),
             commands,
             signing_key: None,
+            noise_static: None,
             sequence_counter: StdArc::new(AtomicU64::new(0)),
         };
         let task = tokio::spawn(run_arc_confirmation(ctx, cancel));
@@ -4211,6 +4237,7 @@ mod tests {
             timing: fast_timing(),
             new_linklocal_address: Box::new(|| "169.254.0.1".to_owned()),
             signing_key: None,
+            noise_static: None,
             require_auth: false,
         };
         let cancel = CancellationToken::new();
@@ -4551,6 +4578,7 @@ mod tests {
             timing: fast_timing(),
             new_linklocal_address: Box::new(|| "169.254.1.1".to_owned()),
             signing_key: None,
+            noise_static: None,
             require_auth: false,
         };
         let cancel = CancellationToken::new();

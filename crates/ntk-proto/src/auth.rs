@@ -185,6 +185,23 @@ fn signing_bytes(method: &str, payload: &[u8], sequence: u64) -> Vec<u8> {
 /// attestation layer rather than signed-over material).
 #[must_use]
 pub fn sign(signing_key: &HybridSigningKey, sequence: u64, method: &str, payload: &[u8]) -> Auth {
+    sign_with_noise(signing_key, sequence, method, payload, None)
+}
+
+/// Same as [`sign`], additionally declaring the sender's 32-byte X25519 Noise
+/// static key in `Auth.noise_static` (additive field 6). The declaration is
+/// **not** part of the signature — the canonical signing encoding stays
+/// `(method, payload, sequence)` — so a message signed here verifies
+/// identically on a peer that has never heard of the field, and the trust in
+/// the declaration comes from the signature on the message carrying it.
+#[must_use]
+pub fn sign_with_noise(
+    signing_key: &HybridSigningKey,
+    sequence: u64,
+    method: &str,
+    payload: &[u8],
+    noise_static: Option<[u8; 32]>,
+) -> Auth {
     let bytes = signing_bytes(method, payload, sequence);
     let ed_signature = signing_key.ed25519().sign(&bytes);
     let mut auth = Auth {
@@ -195,7 +212,7 @@ pub fn sign(signing_key: &HybridSigningKey, sequence: u64, method: &str, payload
         pq_signature: Vec::new(),
         // Set by the transport-encryption layer when the node has an enabled
         // Noise identity; not part of the signature (see `ntk.proto`).
-        noise_static: Vec::new(),
+        noise_static: noise_static.map(|key| key.to_vec()).unwrap_or_default(),
     };
     if let Some(ml) = signing_key.ml_dsa() {
         let pq_signature = ml.sign(&bytes);
@@ -633,5 +650,26 @@ mod tests {
             verify(&auth, "neighborhood.here_i_am", b"payload").unwrap_err(),
             AuthError::BadPqSignatureLength(crate::hybrid::ML_DSA_SIG_LEN + 1)
         );
+    }
+
+    #[test]
+    fn noise_static_declaration_does_not_change_the_signature() {
+        let signing_key = hybrid_key(36);
+        let plain = sign(&signing_key, 1, "neighborhood.here_i_am", b"payload");
+        let announced = sign_with_noise(
+            &signing_key,
+            1,
+            "neighborhood.here_i_am",
+            b"payload",
+            Some([7u8; 32]),
+        );
+        assert_eq!(announced.noise_static, vec![7u8; 32]);
+        // The declaration is attestation, not signed-over material: same key,
+        // sequence, method and payload must produce byte-identical signature
+        // halves, and the announced form must still verify.
+        assert_eq!(announced.signature, plain.signature);
+        assert_eq!(announced.pq_signature, plain.pq_signature);
+        assert_eq!(announced.sequence, plain.sequence);
+        verify(&announced, "neighborhood.here_i_am", b"payload").expect("announced auth verifies");
     }
 }

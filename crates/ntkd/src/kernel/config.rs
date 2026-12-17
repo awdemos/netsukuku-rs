@@ -39,6 +39,25 @@ pub enum SigningScheme {
     HybridMlDsa65,
 }
 
+/// Transport encryption mode for RPC connections (see `ntk_rpc::noise`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+pub enum EncryptionMode {
+    /// Plaintext — the historical behaviour and the default: a node that has
+    /// not opted in produces byte-identical wire output to before transport
+    /// encryption existed, and interoperates with unmodified upstream peers.
+    #[default]
+    #[serde(rename = "off")]
+    Off,
+    /// Noise_IK_25519_ChaChaPoly_SHA256 on every inbound TCP connection: the
+    /// handshake must complete before any envelope is read, so a plaintext
+    /// peer is rejected by construction (there is no downgrade mode to
+    /// misconfigure). The node's X25519 static public key is declared in
+    /// `Auth.noise_static` (additive, unsigned — see `ntk.proto`). Requires
+    /// `node_key_path`: the noise seed persists as `noise.key` beside it.
+    #[serde(rename = "noise-ik")]
+    NoiseIk,
+}
+
 /// The daemon's on-disk configuration: hierarchy shape, monitored interfaces, and RPC port.
 ///
 /// Mirrors upstream's `configuration()` output (`naddr`'s topology, `devs`) plus the one port
@@ -78,6 +97,10 @@ pub struct NtkdConfig {
     /// so identity and hostname ownership survive the switch).
     #[serde(default)]
     signing_scheme: SigningScheme,
+    /// Transport encryption mode (default `off` — byte-identical to before
+    /// the setting existed). `noise-ik` requires `node_key_path`.
+    #[serde(default)]
+    encryption: EncryptionMode,
     /// Top octet of the IPv4 space this daemon routes in — `10.0.0.0/8` by
     /// default (upstream's fixed `10`, `ipv4_compute.vala`). The 24-bit topology encoding
     /// lives entirely below it, so this only relocates the space; capacity is unchanged.
@@ -191,6 +214,9 @@ impl NtkdConfig {
         let config: Self = toml::from_str(text)?;
         let topology = config.topology()?;
         crate::kernel::addressing::check_topology_fits(&topology)?;
+        if config.encryption != EncryptionMode::Off && config.node_key_path.is_none() {
+            return Err(ConfigError::EncryptionWithoutKey);
+        }
         if config.require_auth && config.node_key_path.is_none() {
             return Err(ConfigError::AuthWithoutKey);
         }
@@ -223,6 +249,12 @@ impl NtkdConfig {
     /// Path to this node's persisted RPC-identity signing-key seed, if configured.
     pub fn node_key_path(&self) -> Option<&Path> {
         self.node_key_path.as_deref()
+    }
+
+    /// The configured [`EncryptionMode`] (default: [`EncryptionMode::Off`]).
+    #[must_use]
+    pub fn encryption(&self) -> EncryptionMode {
+        self.encryption
     }
 
     /// The configured [`SigningScheme`] (default: [`SigningScheme::Ed25519`]).
@@ -297,6 +329,10 @@ pub enum ConfigError {
     /// `require_auth` was set without a `node_key_path`. Refused rather than defaulted: a node
     /// that rejects unauthenticated peers but cannot sign its own calls would be unreachable in
     /// both directions, which is a silent, hard-to-diagnose outage.
+    #[error(
+        "encryption is set but no node_key_path is configured (the noise seed persists beside it)"
+    )]
+    EncryptionWithoutKey,
     #[error("require_auth is set but no node_key_path is configured")]
     AuthWithoutKey,
 }
@@ -365,6 +401,50 @@ mod tests {
         assert_eq!(config.signing_scheme(), SigningScheme::HybridMlDsa65);
         let default = NtkdConfig::from_str(VALID).expect("valid config parses");
         assert_eq!(default.signing_scheme(), SigningScheme::Ed25519);
+    }
+
+    #[test]
+    fn encryption_parses_the_deployed_spelling_and_defaults_off() {
+        let text = r#"
+            gsizes = [4, 2, 2, 2]
+            nics = ["eth0"]
+            port = 269
+            node_key_path = "/etc/ntkd/node.key"
+            encryption = "noise-ik"
+        "#;
+        let config = NtkdConfig::from_str(text).expect("valid config parses");
+        assert_eq!(config.encryption(), EncryptionMode::NoiseIk);
+        let default = NtkdConfig::from_str(VALID).expect("valid config parses");
+        assert_eq!(default.encryption(), EncryptionMode::Off);
+    }
+
+    #[test]
+    fn encryption_without_a_node_key_is_refused() {
+        let text = r#"
+            gsizes = [4, 2, 2, 2]
+            nics = ["eth0"]
+            port = 269
+            encryption = "noise-ik"
+        "#;
+        assert!(matches!(
+            NtkdConfig::from_str(text),
+            Err(ConfigError::EncryptionWithoutKey)
+        ));
+    }
+
+    #[test]
+    fn encryption_rejects_unknown_spellings() {
+        // The kebab-case serde default would fold `NoiseIk` onto `noise-ik`
+        // only by luck of the hyphen count; the rename pins it explicitly, so
+        // anything else — including the enum name itself — is a config error.
+        let text = r#"
+            gsizes = [4, 2, 2, 2]
+            nics = ["eth0"]
+            port = 269
+            node_key_path = "/etc/ntkd/node.key"
+            encryption = "NoiseIk"
+        "#;
+        assert!(NtkdConfig::from_str(text).is_err());
     }
 
     /// The vanilla-reference default: authentication is opt-in, so a config that never mentions

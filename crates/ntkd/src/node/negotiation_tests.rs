@@ -253,6 +253,7 @@ async fn spawn_node(
         },
         new_linklocal_address: addr_allocator(idx),
         signing_key: None,
+        noise_static: None,
         require_auth: false,
     };
 

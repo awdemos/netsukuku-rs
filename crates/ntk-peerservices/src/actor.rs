@@ -640,6 +640,7 @@ impl Manager {
             snapshot_rx,
             events_tx,
             signing_key: None,
+            noise_static: None,
             next_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         let manager = Self {
@@ -710,6 +711,9 @@ pub struct Handle {
     /// `None` (the default every existing caller/test still gets) leaves every outbound
     /// `contact_peer` request's `PeerMessageForwarder::auth` unset.
     signing_key: Option<Arc<ntk_proto::hybrid::HybridSigningKey>>,
+    /// This node's X25519 Noise static public key, declared in
+    /// `Auth.noise_static` on origin-auth when transport encryption is on.
+    noise_static: Option<[u8; 32]>,
     /// Strictly-increasing per-signer sequence counter for this identity's own outbound
     /// origin-auth signatures (`ntk_proto::auth::sign`'s `sequence`). Shared (not re-created)
     /// across every `Handle::clone()` so concurrent `contact_peer` callers never reuse a
@@ -775,6 +779,15 @@ impl Handle {
     #[must_use]
     pub fn with_signing_key(mut self, signing_key: ntk_proto::hybrid::HybridSigningKey) -> Self {
         self.signing_key = Some(Arc::new(signing_key));
+        self
+    }
+
+    /// Declares this node's X25519 Noise static public key in origin-auth
+    /// `Auth.noise_static` (additive field 6; not signature-covered). Set
+    /// when transport encryption is enabled; `None` leaves it empty.
+    #[must_use]
+    pub fn with_noise_static(mut self, noise_static: [u8; 32]) -> Self {
+        self.noise_static = Some(noise_static);
         self
     }
 
@@ -886,11 +899,12 @@ impl Handle {
         let key = self.signing_key.as_deref()?;
         let sequence = self.allocate_sequence();
         let payload = crate::origin_auth::origin_signing_payload(client_tuple, p_id, request);
-        Some(ntk_proto::auth::sign(
+        Some(ntk_proto::auth::sign_with_noise(
             key,
             sequence,
             crate::origin_auth::ORIGIN_AUTH_METHOD,
             &payload,
+            self.noise_static,
         ))
     }
 

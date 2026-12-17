@@ -698,6 +698,7 @@ pub async fn spawn_node(
         },
         new_linklocal_address: linklocal_allocator(my_id),
         signing_key: None,
+        noise_static: None,
         require_auth: false,
     };
     let (neighborhood, neighborhood_join) =

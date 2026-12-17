@@ -629,6 +629,7 @@ mod andna_socket_tests {
             },
             new_linklocal_address: Box::new(|| "169.254.1.1".to_owned()),
             signing_key: None,
+            noise_static: None,
             require_auth: false,
         };
         let cancel = tokio_util::sync::CancellationToken::new();

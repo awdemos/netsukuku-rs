@@ -690,6 +690,9 @@ async fn bootstrap_generation<K>(
     // them: `andna_key::load_or_generate` is idempotent against the same path, and a migration is
     // rare enough that the extra file read is immaterial.
     signing_key: Option<ntk_proto::hybrid::HybridSigningKey>,
+    // X25519 Noise static public key when transport encryption is on; threaded to
+    // `services::spawn` for origin-auth `Auth.noise_static` declarations.
+    noise_static: Option<[u8; 32]>,
     require_auth: bool,
     // A retiring generation's exported Coordinator state, or `None` on a first boot. See
     // `services::spawn`'s own parameter doc; `migrate` captures this from the outgoing
@@ -768,6 +771,7 @@ where
         tasks,
         &cancel,
         signing_key,
+        noise_static,
         require_auth,
         coordinator_handoff,
         process,
@@ -874,6 +878,17 @@ where
         .node_key_path()
         .map(crate::node::andna_key::load_or_generate)
         .transpose()?;
+    // Noise static public key for announcements/pinning when transport encryption is
+    // on. Loaded here (not just in `transport`) because migrations reload every
+    // generation from config — `noise_key::load_or_generate` is idempotent
+    // against the same path, mirroring the signing key's reload contract.
+    let noise_static = match (config.encryption(), config.node_key_path()) {
+        (crate::kernel::config::EncryptionMode::NoiseIk, Some(key_path)) => Some(
+            crate::node::noise_key::load_or_generate(&key_path.with_file_name("noise.key"))?
+                .public(),
+        ),
+        _ => None,
+    };
     let require_auth = config.require_auth();
     let kernel = KernelHandle(routing_kernel.clone());
     crate::kernel::preflight::check(&kernel).await?;
@@ -940,6 +955,7 @@ where
         &mut generation_tasks,
         generation_cancel.clone(),
         signing_key.clone(),
+        noise_static,
         require_auth,
         // First generation of this process: no prior Coordinator state exists to inherit.
         None,
@@ -996,6 +1012,7 @@ where
             generation_cancel,
             generation_tasks,
             signing_key,
+            noise_static,
             require_auth,
             table_allocator,
             hooking_retarget: generation.retarget,
@@ -1083,6 +1100,9 @@ struct SteadyStateCtx<K> {
     /// `bootstrap_generation` call so a negotiated re-address keeps signing outbound
     /// origin-auth requests with the same identity.
     signing_key: Option<ntk_proto::hybrid::HybridSigningKey>,
+    // X25519 Noise static public key when transport encryption is on; threaded to
+    // `services::spawn` for origin-auth `Auth.noise_static` declarations.
+    noise_static: Option<[u8; 32]>,
     require_auth: bool,
     /// Numbered routing-table/rule-priority pool for this process's identity generations,
     /// constructed once in [`run`] and kept for the process's whole life. The main identity's
@@ -1692,6 +1712,7 @@ where
         &mut new_tasks,
         new_generation_cancel.clone(),
         ctx.signing_key.clone(),
+        ctx.noise_static,
         ctx.require_auth,
         Some(coordinator_handoff.clone()),
         None,
@@ -1739,6 +1760,7 @@ where
                 &mut recovery_tasks,
                 recovery_cancel.clone(),
                 ctx.signing_key.clone(),
+                ctx.noise_static,
                 ctx.require_auth,
                 Some(coordinator_handoff),
                 None,

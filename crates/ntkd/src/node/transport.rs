@@ -105,6 +105,17 @@ pub async fn start(
         };
         broadcasters.insert(nic.clone(), Arc::new(broadcaster));
     }
+    // Noise transport identity, loaded before any bind so a missing/invalid seed fails
+    // startup instead of leaving sockets half-up. `off` (the default) never touches the
+    // file; `noise-ik` load-or-generates `noise.key` beside the node key.
+    let noise_identity = match (config.encryption(), config.node_key_path()) {
+        (crate::kernel::config::EncryptionMode::NoiseIk, Some(key_path)) => {
+            let noise_path = key_path.with_file_name("noise.key");
+            Some(crate::node::noise_key::load_or_generate(&noise_path)?)
+        }
+        _ => None,
+    };
+
     // Bound before any kernel state exists: a bind failure (port in use, privileged port
     // without CAP_NET_BIND_SERVICE) must not leave an installed identity address/rule behind.
     let server = match TcpServer::bind(format!("0.0.0.0:{}", config.port()).parse()?, 1 << 20).await
@@ -118,6 +129,12 @@ pub async fn start(
                 &source
             )));
         }
+    };
+    // Encryption enforcement lives in the server: with an identity, every accepted
+    // connection must complete a Noise IK handshake before its first envelope.
+    let server = match &noise_identity {
+        Some(identity) => server.with_noise(identity.clone()),
+        None => server,
     };
 
     let neighborhood_stub_factory = Arc::new(NeighborhoodStubFactoryAdapter {
@@ -145,6 +162,7 @@ pub async fn start(
         timing: config.neighborhood_timing(),
         new_linklocal_address: linklocal_allocator(my_id),
         signing_key,
+        noise_static: noise_identity.as_ref().map(ntk_rpc::NoiseIdentity::public),
         require_auth: config.require_auth(),
     };
     let (neighborhood, neighborhood_join) =

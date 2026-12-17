@@ -13,6 +13,7 @@ pub mod kernel_handle;
 pub mod lifecycle;
 #[cfg(test)]
 mod negotiation_tests;
+pub mod noise_key;
 pub mod peers;
 pub mod registry;
 pub mod services;

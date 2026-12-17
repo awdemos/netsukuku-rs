@@ -30,6 +30,20 @@ released in lockstep, so they always share a version even when only some of them
   config setting are the remaining increment-2 wiring; with no identity configured the
   daemon behaves exactly as before.
 
+- **Noise transport encryption made reachable from config (increment 2b, `ntkd`)** —
+  `[node] encryption = "noise-ik"` (default `off`, byte-identical to before) load-or-
+  generates `noise.key` beside `node_key_path` (raw 32-byte seed, `0600`, temp+rename,
+  wrong length or over-broad permissions refused), hands the identity to `TcpServer`
+  (inbound enforcement), and declares its X25519 public in `Auth.noise_static` on every
+  signed outbound call: `ntk_proto::auth::sign_with_noise` is the single chokepoint (the
+  signature is unchanged — the declaration is attestation, pinned by a test asserting
+  byte-identical signature halves), threaded through `ntk-neighborhood`'s config (all
+  five methods, including the `here_i_am` announcement peers pin against) and
+  `ntk-peerservices`' origin-auth. `encryption` without `node_key_path` is refused at
+  parse time; unknown spellings fail like the signing-scheme renames. Outbound
+  pin-on-dial (`connect_noise` from the neighborhood's learned pins) is the remaining
+  increment-2c wiring; with `off` (the default) nothing above reads the seed file.
+
 - **README rewritten around the tech story** — the opening now states what the project is
   (centreless L3 mesh; the daemon owns real kernel routing tables via netlink, no TUN, no
   `ip`/`iptables` shelling) and what distinguishes it (PQ hybrid identity, Noise IK
