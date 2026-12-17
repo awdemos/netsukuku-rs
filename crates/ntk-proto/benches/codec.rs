@@ -187,7 +187,8 @@ fn bench_envelope_roundtrip(c: &mut Criterion) {
 fn bench_auth(c: &mut Criterion) {
     let mut group = c.benchmark_group("auth");
 
-    let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+    let signing_key =
+        ntk_proto::hybrid::HybridSigningKey::Legacy(SigningKey::from_bytes(&[7u8; 32]));
     let method = "ntk.rpc.v1.NeighborhoodManager/HereIAm";
     let envelope = sample_envelope();
     let payload = envelope
@@ -249,10 +250,52 @@ fn bench_auth(c: &mut Criterion) {
     group.finish();
 }
 
+/// Hybrid (ed25519 ‖ ML-DSA-65) sign/verify cost — the numbers behind
+/// [`ntk_proto::hybrid`]'s "opt-in per node" claim: PQ signing is an order
+/// of magnitude past classical, which is exactly why auth stays per-arc /
+/// per-origin-request and never per relay hop.
+fn bench_auth_hybrid(c: &mut Criterion) {
+    let mut group = c.benchmark_group("auth_hybrid");
+    let signing_key = ntk_proto::hybrid::HybridSigningKey::from_seeds([7u8; 32], Some([8u8; 32]));
+    let method = "ntk.rpc.v1.NeighborhoodManager/HereIAm";
+    let envelope = sample_envelope();
+    let payload = envelope
+        .as_request()
+        .and_then(|r| r.call.as_ref())
+        .expect("sample envelope carries a MethodCall")
+        .encode_to_vec();
+
+    group.bench_function("sign", |b| {
+        b.iter(|| {
+            black_box(auth::sign(
+                black_box(&signing_key),
+                1,
+                method,
+                black_box(&payload),
+            ))
+        })
+    });
+
+    let signed = auth::sign(&signing_key, 1, method, &payload);
+    group.bench_function("verify", |b| {
+        b.iter(|| {
+            black_box(auth::verify(
+                black_box(&signed),
+                method,
+                black_box(&payload),
+            ))
+            .unwrap()
+        })
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_domain_codec,
     bench_envelope_roundtrip,
-    bench_auth
+    bench_auth,
+    bench_auth_hybrid
 );
 criterion_main!(benches);

@@ -118,7 +118,11 @@ fn build_peers_network() -> (Vec<PeersHandle>, CancellationToken) {
             topology.levels(),
         );
         tokio::spawn(manager.run(cancel.child_token()));
-        handles.push(handle.with_signing_key(SigningKey::from_bytes(&[0xA0 + i as u8; 32])));
+        handles.push(
+            handle.with_signing_key(ntk_proto::hybrid::HybridSigningKey::Legacy(
+                SigningKey::from_bytes(&[0xA0 + i as u8; 32]),
+            )),
+        );
     }
 
     let stubs: Vec<Arc<dyn PeersStub>> = handles
@@ -192,7 +196,7 @@ fn signed_request(
         .unwrap()
         .as_secs();
     RegisterRequest::sign(
-        key,
+        &ntk_proto::hybrid::HybridSigningKey::Legacy(key.clone()),
         Hostname::new(name).unwrap(),
         owner.clone(),
         sequence,

@@ -66,6 +66,18 @@ message RegisterRequest {
   uint32 zero_weight = 7;
   repeated SnsdRecord snsd_records = 8;
   bytes signature = 9;
+  // Post-quantum hybrid attestation (FIPS 204 ML-DSA-65), optional — see
+  // `ntk_proto::hybrid` for the scheme and `ntk-andna/src/record.rs` for
+  // the semantics: both present => `signature` is accompanied by a second
+  // signature over the *same* `signing_bytes` under `pq_owner_key`.
+  // `owner_key` stays the 32-byte ed25519 key in every scheme — hostname
+  // ownership, renewal continuity, and sequence tracking all key off it
+  // unchanged. Additive on purpose: an older peer ignores fields 10/11 and
+  // the ed25519 signature still verifies, so hybrid registrations and
+  // classical hash nodes interoperate during rolling upgrades. Upstream
+  // (Vala) has no post-quantum support; this is a recorded deviation.
+  bytes pq_owner_key = 10;
+  bytes pq_signature = 11;
 }
 
 

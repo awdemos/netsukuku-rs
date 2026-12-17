@@ -12,10 +12,11 @@ use std::sync::Arc as StdArc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use ntk_common::Cost;
 use ntk_netlink::NetlinkError;
 use ntk_proto::auth::SequenceGuard;
+use ntk_proto::hybrid::HybridSigningKey;
 use ntk_proto::v1::method_call::Call;
 use ntk_proto::v1::response_payload::Value as ResponseValue;
 use ntk_proto::v1::{Empty, MethodCall, NeighborhoodArcArgs, RemoteError, ResponsePayload};
@@ -82,7 +83,7 @@ pub struct NeighborhoodConfig<K> {
     /// Deliberately a *different* key than ANDNA's own signing key
     /// (`crates/ntkd/src/kernel/config.rs`'s `NtkdConfig::node_key_path` vs `andna_key_path`
     /// doc): this one proves transport identity, not hostname ownership.
-    pub signing_key: Option<SigningKey>,
+    pub signing_key: Option<HybridSigningKey>,
     /// Reject inbound neighbourhood calls that carry no valid, verified `ntk_proto::auth`
     /// block — see `Manager::authenticate`'s doc for exactly what this gates. Defaults to
     /// `false` (matching [`crate::NeighborhoodConfig::signing_key`]'s own default), the only
@@ -447,7 +448,7 @@ pub struct Manager<K> {
     /// This node's outbound signing identity — see [`NeighborhoodConfig::signing_key`]'s doc.
     /// `StdArc`-wrapped so it can be cheaply cloned into the background tasks that also sign
     /// outbound calls independently of the command loop (`RadarContext`/`ArcMonitorContext`).
-    signing_key: Option<StdArc<SigningKey>>,
+    signing_key: Option<StdArc<HybridSigningKey>>,
     /// The single monotonic sequence counter every signed outbound call (actor-inline or
     /// background-task) draws its `ntk_proto::v1::Auth::sequence` from — see
     /// [`wire::sign_call`]'s doc for why it must be shared rather than per-call-site. `StdArc`
@@ -1796,7 +1797,7 @@ struct RadarContext {
     my_id: NodeId,
     stub_factory: StdArc<dyn NeighborhoodStubFactory>,
     timing: NeighborhoodTiming,
-    signing_key: Option<StdArc<SigningKey>>,
+    signing_key: Option<StdArc<HybridSigningKey>>,
     sequence_counter: StdArc<AtomicU64>,
 }
 
@@ -1845,7 +1846,7 @@ struct ArcMonitorContext {
     my_id: NodeId,
     timing: NeighborhoodTiming,
     commands: mpsc::UnboundedSender<Command>,
-    signing_key: Option<StdArc<SigningKey>>,
+    signing_key: Option<StdArc<HybridSigningKey>>,
     sequence_counter: StdArc<AtomicU64>,
 }
 
@@ -4279,8 +4280,8 @@ mod tests {
     // Sender authentication (`Manager::authenticate`, `ArcEntry::verified_key`)
     // ---------------------------------------------------------------------
 
-    fn auth_key(seed: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed; 32])
+    fn auth_key(seed: u8) -> HybridSigningKey {
+        HybridSigningKey::Legacy(ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
     }
 
     #[tokio::test]
@@ -4289,7 +4290,7 @@ mod tests {
         mgr.nics
             .insert("eth0".to_owned(), nic_state("aa:aa", "169.254.0.1"));
         let peer_id = NodeId::from_raw(2).unwrap();
-        let verifying_key = auth_key(9).verifying_key();
+        let verifying_key = auth_key(9).ed25519().verifying_key();
 
         mgr.handle_here_i_am(
             "eth0".to_owned(),
@@ -4318,8 +4319,8 @@ mod tests {
                 None,
             ),
         );
-        let key1 = auth_key(1).verifying_key();
-        let key2 = auth_key(2).verifying_key();
+        let key1 = auth_key(1).ed25519().verifying_key();
+        let key2 = auth_key(2).ed25519().verifying_key();
         assert_ne!(key1, key2);
         mgr.arcs.get_mut("bb:bb").unwrap().verified_key = Some(key1);
 
@@ -4354,7 +4355,8 @@ mod tests {
                 None,
             ),
         );
-        mgr.arcs.get_mut("bb:bb").unwrap().verified_key = Some(auth_key(1).verifying_key());
+        mgr.arcs.get_mut("bb:bb").unwrap().verified_key =
+            Some(auth_key(1).ed25519().verifying_key());
 
         // require_auth stays off, but a bare, unsigned message must still be unable to act on
         // an identity a real signature already claimed -- otherwise the pin is toothless
@@ -4385,7 +4387,7 @@ mod tests {
                 None,
             ),
         );
-        let key = auth_key(3).verifying_key();
+        let key = auth_key(3).ed25519().verifying_key();
         mgr.arcs.get_mut("bb:bb").unwrap().verified_key = Some(key);
 
         let result = mgr.handle_can_you_export(
@@ -4414,7 +4416,7 @@ mod tests {
                 None,
             ),
         );
-        let key = auth_key(4).verifying_key();
+        let key = auth_key(4).ed25519().verifying_key();
 
         mgr.handle_can_you_export(
             peer_id,
@@ -4468,7 +4470,7 @@ mod tests {
         mgr.nics
             .insert("eth0".to_owned(), nic_state("aa:aa", "169.254.0.1"));
         let peer_id = NodeId::from_raw(2).unwrap();
-        let verifying_key = auth_key(6).verifying_key();
+        let verifying_key = auth_key(6).ed25519().verifying_key();
 
         mgr.handle_here_i_am(
             "eth0".to_owned(),

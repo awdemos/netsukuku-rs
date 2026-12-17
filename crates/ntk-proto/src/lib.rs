@@ -27,6 +27,7 @@ pub mod v1 {
 
 pub mod auth;
 pub mod domain;
+pub mod hybrid;
 
 mod envelope;
 

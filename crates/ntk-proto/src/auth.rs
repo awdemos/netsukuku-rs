@@ -37,10 +37,12 @@
 //! `signing_bytes` has no such separator — an oversight this module does
 //! not repeat.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
+use ml_dsa::{EncodedVerifyingKey, KeyExport, Keypair, MlDsa65, SignatureEncoding};
 use std::collections::HashMap;
 use thiserror::Error;
 
+use crate::hybrid::{HybridSigningKey, ML_DSA_PK_LEN, ML_DSA_SIG_LEN};
 use crate::v1::Auth;
 
 /// Mixed into every signature's input so a signature produced for this
@@ -80,6 +82,30 @@ pub enum AuthError {
     /// mismatched method, or mismatched sequence.
     #[error("signature verification failed")]
     SignatureMismatch,
+
+    /// `Auth::pq_signer_key` was present but not exactly [`ML_DSA_PK_LEN`]
+    /// bytes. See [`crate::hybrid`] for the post-quantum scheme.
+    #[error("pq_signer_key must be {ML_DSA_PK_LEN} bytes, got {0}")]
+    BadPqKeyLength(usize),
+
+    /// `pq_signature` was present but not exactly [`ML_DSA_SIG_LEN`]
+    /// bytes.
+    #[error("pq_signature must be {ML_DSA_SIG_LEN} bytes, got {0}")]
+    BadPqSignatureLength(usize),
+
+    /// The ed25519 signature verified but the accompanying ML-DSA-65
+    /// signature did not — tampered PQ half, mismatched PQ key, or a
+    /// classical-only sender whose PQ fields were forged.
+    #[error("post-quantum signature verification failed")]
+    PqSignatureMismatch,
+
+    /// Exactly one of `pq_signer_key` / `pq_signature` was present. The
+    /// hybrid scheme is all-or-nothing: a lone PQ field is either a
+    /// truncated message or a forged downgrade, never a valid auth block.
+    #[error(
+        "post-quantum auth fields are incomplete: both pq_signer_key and pq_signature must be present together"
+    )]
+    IncompleteHybridAuth,
 
     /// [`SequenceGuard::observe`] saw a sequence that is not strictly
     /// greater than the highest one already recorded for this signer.
@@ -152,14 +178,28 @@ fn signing_bytes(method: &str, payload: &[u8], sequence: u64) -> Vec<u8> {
 /// `payload`, is exactly what [`verify`] must be given to accept this
 /// signature — a signature produced for one `method` never verifies
 /// against another (see the transplant test in this module).
+///
+/// A [`HybridSigningKey::Hybrid`] key produces the ed25519 `signature` plus
+/// the `pq_signer_key`/`pq_signature` pair, both covering the *same*
+/// canonical bytes (see [`crate::hybrid`] for why the PQ half is an
+/// attestation layer rather than signed-over material).
 #[must_use]
-pub fn sign(signing_key: &SigningKey, sequence: u64, method: &str, payload: &[u8]) -> Auth {
-    let signature = signing_key.sign(&signing_bytes(method, payload, sequence));
-    Auth {
-        signer_key: signing_key.verifying_key().to_bytes().to_vec(),
+pub fn sign(signing_key: &HybridSigningKey, sequence: u64, method: &str, payload: &[u8]) -> Auth {
+    let bytes = signing_bytes(method, payload, sequence);
+    let ed_signature = signing_key.ed25519().sign(&bytes);
+    let mut auth = Auth {
+        signer_key: signing_key.ed25519().verifying_key().to_bytes().to_vec(),
         sequence,
-        signature: signature.to_bytes().to_vec(),
+        signature: ed_signature.to_bytes().to_vec(),
+        pq_signer_key: Vec::new(),
+        pq_signature: Vec::new(),
+    };
+    if let Some(ml) = signing_key.ml_dsa() {
+        let pq_signature = ml.sign(&bytes);
+        auth.pq_signer_key = ml.verifying_key().to_bytes().to_vec();
+        auth.pq_signature = pq_signature.to_bytes().to_vec();
     }
+    auth
 }
 
 /// Verifies `auth` was produced by [`sign`] for this exact
@@ -193,9 +233,40 @@ pub fn verify(auth: &Auth, method: &str, payload: &[u8]) -> Result<VerifyingKey,
         .map_err(|_| AuthError::BadSignatureLength(auth.signature.len()))?;
     let signer_key = VerifyingKey::from_bytes(&key_bytes).map_err(|_| AuthError::MalformedKey)?;
     let signature = Signature::from_bytes(&sig_bytes);
+    let bytes = signing_bytes(method, payload, auth.sequence);
     signer_key
-        .verify(&signing_bytes(method, payload, auth.sequence), &signature)
+        .verify(&bytes, &signature)
         .map_err(|_| AuthError::SignatureMismatch)?;
+
+    // Post-quantum attestation layer (see `crate::hybrid`): both PQ fields
+    // absent => classical-only auth, exactly the historical path. Exactly
+    // one present => reject (truncation or forged downgrade). Both present
+    // => the ML-DSA-65 signature must verify over the *same* bytes under
+    // the claimed PQ key, in addition to the ed25519 signature above.
+    match (auth.pq_signer_key.is_empty(), auth.pq_signature.is_empty()) {
+        (true, true) => {}
+        (false, false) => {
+            let pq_key_bytes: [u8; ML_DSA_PK_LEN] = auth
+                .pq_signer_key
+                .as_slice()
+                .try_into()
+                .map_err(|_| AuthError::BadPqKeyLength(auth.pq_signer_key.len()))?;
+            let pq_sig_bytes: [u8; ML_DSA_SIG_LEN] = auth
+                .pq_signature
+                .as_slice()
+                .try_into()
+                .map_err(|_| AuthError::BadPqSignatureLength(auth.pq_signature.len()))?;
+            let pq_key = crate::hybrid::MlDsaVerifyingKey::decode(
+                &EncodedVerifyingKey::<MlDsa65>::from(pq_key_bytes),
+            );
+            let pq_sig = crate::hybrid::MlDsaSignature::try_from(pq_sig_bytes.as_slice())
+                .map_err(|_| AuthError::PqSignatureMismatch)?;
+            pq_key
+                .verify(&bytes, &pq_sig)
+                .map_err(|_| AuthError::PqSignatureMismatch)?;
+        }
+        _ => return Err(AuthError::IncompleteHybridAuth),
+    }
     Ok(signer_key)
 }
 
@@ -316,9 +387,14 @@ impl Default for SequenceGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
 
-    fn key(seed: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed; 32])
+    fn key(seed: u8) -> HybridSigningKey {
+        HybridSigningKey::Legacy(SigningKey::from_bytes(&[seed; 32]))
+    }
+
+    fn hybrid_key(seed: u8) -> HybridSigningKey {
+        HybridSigningKey::from_seeds([seed; 32], Some([seed.wrapping_add(128); 32]))
     }
 
     #[test]
@@ -326,7 +402,7 @@ mod tests {
         let signing_key = key(1);
         let auth = sign(&signing_key, 1, "neighborhood.here_i_am", b"payload");
         let signer = verify(&auth, "neighborhood.here_i_am", b"payload").unwrap();
-        assert_eq!(signer, signing_key.verifying_key());
+        assert_eq!(signer, signing_key.ed25519().verifying_key());
     }
 
     #[test]
@@ -397,7 +473,7 @@ mod tests {
     #[test]
     fn sequence_guard_accepts_strictly_increasing_sequences() {
         let mut guard = SequenceGuard::new();
-        let signer = key(8).verifying_key();
+        let signer = key(8).ed25519().verifying_key();
         guard.observe(signer, 1).unwrap();
         guard.observe(signer, 2).unwrap();
         guard.observe(signer, 100).unwrap();
@@ -407,7 +483,7 @@ mod tests {
     #[test]
     fn sequence_guard_rejects_an_exact_replay() {
         let mut guard = SequenceGuard::new();
-        let signer = key(9).verifying_key();
+        let signer = key(9).ed25519().verifying_key();
         guard.observe(signer, 5).unwrap();
         let err = guard.observe(signer, 5).unwrap_err();
         assert_eq!(
@@ -422,7 +498,7 @@ mod tests {
     #[test]
     fn sequence_guard_rejects_a_stale_sequence() {
         let mut guard = SequenceGuard::new();
-        let signer = key(10).verifying_key();
+        let signer = key(10).ed25519().verifying_key();
         guard.observe(signer, 10).unwrap();
         let err = guard.observe(signer, 3).unwrap_err();
         assert_eq!(
@@ -437,8 +513,8 @@ mod tests {
     #[test]
     fn sequence_guard_tracks_independent_signers_independently() {
         let mut guard = SequenceGuard::new();
-        let alice = key(11).verifying_key();
-        let bob = key(12).verifying_key();
+        let alice = key(11).ed25519().verifying_key();
+        let bob = key(12).ed25519().verifying_key();
         guard.observe(alice, 50).unwrap();
         // Bob's first sequence is unrelated to Alice's history.
         guard.observe(bob, 1).unwrap();
@@ -448,9 +524,9 @@ mod tests {
     #[test]
     fn sequence_guard_evicts_the_least_recently_updated_signer_once_at_capacity() {
         let mut guard = SequenceGuard::with_capacity(2);
-        let a = key(20).verifying_key();
-        let b = key(21).verifying_key();
-        let c = key(22).verifying_key();
+        let a = key(20).ed25519().verifying_key();
+        let b = key(21).ed25519().verifying_key();
+        let c = key(22).ed25519().verifying_key();
 
         guard.observe(a, 1).unwrap();
         guard.observe(b, 1).unwrap();
@@ -470,5 +546,89 @@ mod tests {
     fn sequence_guard_capacity_is_clamped_to_at_least_one() {
         let guard = SequenceGuard::with_capacity(0);
         assert_eq!(guard.max_signers, 1);
+    }
+
+    #[test]
+    fn a_hybrid_signature_verifies_and_returns_the_ed25519_identity() {
+        let signing_key = hybrid_key(30);
+        let auth = sign(&signing_key, 1, "neighborhood.here_i_am", b"payload");
+        assert!(!auth.pq_signer_key.is_empty() && !auth.pq_signature.is_empty());
+        let signer = verify(&auth, "neighborhood.here_i_am", b"payload").unwrap();
+        assert_eq!(signer, signing_key.ed25519().verifying_key());
+    }
+
+    #[test]
+    fn a_tampered_post_quantum_signature_fails_verification() {
+        let signing_key = hybrid_key(31);
+        let mut auth = sign(&signing_key, 1, "neighborhood.here_i_am", b"payload");
+        let last = auth.pq_signature.len() - 1;
+        auth.pq_signature[last] ^= 1;
+        assert_eq!(
+            verify(&auth, "neighborhood.here_i_am", b"payload").unwrap_err(),
+            AuthError::PqSignatureMismatch
+        );
+    }
+
+    #[test]
+    fn a_stripped_post_quantum_signature_still_verifies_as_classical() {
+        // Documented downgrade semantics: the PQ half is an attestation
+        // layer, so removing it leaves a valid classical auth block (see
+        // `crate::hybrid`'s module doc for why that is assurance loss,
+        // not ownership loss).
+        let signing_key = hybrid_key(32);
+        let mut auth = sign(&signing_key, 1, "neighborhood.here_i_am", b"payload");
+        auth.pq_signer_key.clear();
+        auth.pq_signature.clear();
+        verify(&auth, "neighborhood.here_i_am", b"payload").unwrap();
+    }
+
+    #[test]
+    fn exactly_one_post_quantum_field_is_rejected() {
+        let signing_key = hybrid_key(33);
+        let mut auth = sign(&signing_key, 1, "neighborhood.here_i_am", b"payload");
+        auth.pq_signature.clear();
+        assert_eq!(
+            verify(&auth, "neighborhood.here_i_am", b"payload").unwrap_err(),
+            AuthError::IncompleteHybridAuth
+        );
+        let mut auth = sign(&signing_key, 1, "neighborhood.here_i_am", b"payload");
+        auth.pq_signer_key.clear();
+        assert_eq!(
+            verify(&auth, "neighborhood.here_i_am", b"payload").unwrap_err(),
+            AuthError::IncompleteHybridAuth
+        );
+    }
+
+    #[test]
+    fn a_post_quantum_key_transplanted_under_the_same_ed25519_identity_fails() {
+        // Same ed25519 seed, different ML-DSA seed: the classical half
+        // verifies, the PQ half must not.
+        let k1 = HybridSigningKey::from_seeds([1u8; 32], Some([2u8; 32]));
+        let k2 = HybridSigningKey::from_seeds([1u8; 32], Some([3u8; 32]));
+        let mut auth = sign(&k1, 1, "neighborhood.here_i_am", b"payload");
+        let other = sign(&k2, 1, "neighborhood.here_i_am", b"payload");
+        auth.pq_signer_key = other.pq_signer_key;
+        assert_eq!(
+            verify(&auth, "neighborhood.here_i_am", b"payload").unwrap_err(),
+            AuthError::PqSignatureMismatch
+        );
+    }
+
+    #[test]
+    fn wrong_length_post_quantum_fields_are_errors_not_panics() {
+        let signing_key = hybrid_key(34);
+        let mut auth = sign(&signing_key, 1, "neighborhood.here_i_am", b"payload");
+        auth.pq_signer_key
+            .truncate(crate::hybrid::ML_DSA_PK_LEN - 1);
+        assert_eq!(
+            verify(&auth, "neighborhood.here_i_am", b"payload").unwrap_err(),
+            AuthError::BadPqKeyLength(crate::hybrid::ML_DSA_PK_LEN - 1)
+        );
+        let mut auth = sign(&signing_key, 1, "neighborhood.here_i_am", b"payload");
+        auth.pq_signature.push(0);
+        assert_eq!(
+            verify(&auth, "neighborhood.here_i_am", b"payload").unwrap_err(),
+            AuthError::BadPqSignatureLength(crate::hybrid::ML_DSA_SIG_LEN + 1)
+        );
     }
 }

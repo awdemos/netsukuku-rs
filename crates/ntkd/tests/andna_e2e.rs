@@ -152,7 +152,7 @@ async fn node_a_body(
     my_id: NodeId,
     dev: &'static str,
     hostname: Hostname,
-    owner_key: SigningKey,
+    owner_key: ntk_proto::hybrid::HybridSigningKey,
     ready_tx: oneshot::Sender<Result<(), String>>,
     my_done_tx: oneshot::Sender<()>,
     peer_done_rx: oneshot::Receiver<()>,
@@ -300,36 +300,27 @@ async fn node_b_body(
     })
 }
 
-/// Two real `ntkd` daemons, each in its own network namespace joined by a real veth pair,
-/// establish a real neighborhood arc and a real kernel route (exactly
-/// `real_netns_two_daemons_establish_arc_and_route`'s own proof), then node A registers a
-/// hostname through its real `ntk_andna::Handle` and node B resolves the identical hostname
-/// through its own — asserted, before either daemon runs, to require a real cross-node
-/// `PeersRpcHandler` round trip rather than a local self-loop (see this file's module doc).
-///
-/// # Running
-/// Needs the same capability as the rest of this crate's privileged suite — the equivalent of
-/// `CAP_NET_ADMIN` over a set of network namespaces it owns, which a rootless user namespace
-/// grants over namespaces it creates itself:
-///
-/// ```text
-/// unshare --net --map-root-user -- \
-///     cargo test -p ntkd --offline --test andna_e2e -- --ignored
-/// ```
-///
-/// Not run by default `cargo test` — see `#[ignore]`.
-#[ignore = "requires the equivalent of CAP_NET_ADMIN over its own network namespaces"]
-#[tokio::test]
-async fn hostname_registered_on_one_real_daemon_resolves_from_a_different_real_daemon() {
+/// One two-daemon scenario: namespace/segment/device names and node identities, unique per
+/// test so several `#[ignore]`d scenarios can run in the same `--ignored` invocation.
+struct Scenario {
+    segment: &'static str,
+    dev_a: &'static str,
+    dev_b: &'static str,
+    id_a: i32,
+    id_b: i32,
+}
+
+/// The shared two-real-daemon scenario: A registers `hostname` under `owner_key`, B resolves
+/// it over a real veth segment. Every assertion (arc, kernel route, `Registered` outcome,
+/// single record resolving to A's naddr) is the same in both scenarios — what differs is
+/// only the signing key's scheme, so each test below states exactly what its key proves.
+async fn run_two_daemon_e2e(sc: Scenario, owner_key: ntk_proto::hybrid::HybridSigningKey) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_test_writer()
         .try_init();
-
-    const DEV_A: &str = "andna-e2e-a";
-    const DEV_B: &str = "andna-e2e-b";
 
     let hostname = hostname_routing_to_a();
 
@@ -351,19 +342,19 @@ async fn hostname_registered_on_one_real_daemon_resolves_from_a_different_real_d
         );
     }
 
-    let owner_key = SigningKey::from_bytes(&[42u8; 32]);
     let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
     let (done_tx_a, done_rx_a) = oneshot::channel();
     let (done_tx_b, done_rx_b) = oneshot::channel();
 
     let worker_a = {
         let hostname = hostname.clone();
-        netns::NamespaceWorker::spawn("andna-a", move || {
+        let dev_a = sc.dev_a;
+        netns::NamespaceWorker::spawn(sc.segment_a_label(), move || {
             node_a_body(
-                NodeId::from_raw(701).unwrap(),
-                DEV_A,
+                NodeId::from_raw(sc.id_a).unwrap(),
+                dev_a,
                 hostname,
-                owner_key,
+                owner_key.clone(),
                 ready_tx,
                 done_tx_a,
                 done_rx_b,
@@ -372,10 +363,11 @@ async fn hostname_registered_on_one_real_daemon_resolves_from_a_different_real_d
     };
     let worker_b = {
         let hostname = hostname.clone();
-        netns::NamespaceWorker::spawn("andna-b", move || {
+        let dev_b = sc.dev_b;
+        netns::NamespaceWorker::spawn(sc.segment_b_label(), move || {
             node_b_body(
-                NodeId::from_raw(702).unwrap(),
-                DEV_B,
+                NodeId::from_raw(sc.id_b).unwrap(),
+                dev_b,
                 hostname,
                 ready_rx,
                 done_tx_b,
@@ -387,15 +379,15 @@ async fn hostname_registered_on_one_real_daemon_resolves_from_a_different_real_d
     let fds = [worker_a.fd(), worker_b.fd()];
     let root = netns::root_handle().expect("root rtnetlink handle");
     let segment = netns::Segment {
-        name: "andnae2e",
+        name: sc.segment,
         members: vec![
             netns::Member {
                 node: 0,
-                dev: DEV_A,
+                dev: sc.dev_a,
             },
             netns::Member {
                 node: 1,
-                dev: DEV_B,
+                dev: sc.dev_b,
             },
         ],
     };
@@ -420,12 +412,12 @@ async fn hostname_registered_on_one_real_daemon_resolves_from_a_different_real_d
     eprintln!("node-b: {report_b:#?}");
 
     assert!(
-        report_a.node.arc_cost(DEV_A).is_some(),
+        report_a.node.arc_cost(sc.dev_a).is_some(),
         "node A never measured a cost for its neighbor — no arc established: {:#?}",
         report_a.node.arcs
     );
     assert!(
-        report_b.node.arc_cost(DEV_B).is_some(),
+        report_b.node.arc_cost(sc.dev_b).is_some(),
         "node B never measured a cost for its neighbor — no arc established: {:#?}",
         report_b.node.arcs
     );
@@ -468,4 +460,77 @@ async fn hostname_registered_on_one_real_daemon_resolves_from_a_different_real_d
          this hostname), this is the proof that node B's answer came from a real \
          `PeersRpcHandler` round trip to node A, not a local read"
     );
+}
+
+impl Scenario {
+    fn segment_a_label(&self) -> &'static str {
+        // NamespaceWorker labels are process-global; derive from the segment name.
+        match self.segment {
+            "andnae2e" => "andna-a",
+            _ => "andna-hybrid-a",
+        }
+    }
+    fn segment_b_label(&self) -> &'static str {
+        match self.segment {
+            "andnae2e" => "andna-b",
+            _ => "andna-hybrid-b",
+        }
+    }
+}
+
+/// Two real `ntkd` daemons, each in its own network namespace joined by a real veth pair,
+/// establish a real neighborhood arc and a real kernel route (exactly
+/// `real_netns_two_daemons_establish_arc_and_route`'s own proof), then node A registers a
+/// hostname through its real `ntk_andna::Handle` and node B resolves the identical hostname
+/// through its own — asserted, before either daemon runs, to require a real cross-node
+/// `PeersRpcHandler` round trip rather than a local self-loop (see this file's module doc).
+///
+/// # Running
+/// Needs the same capability as the rest of this crate's privileged suite — the equivalent of
+/// `CAP_NET_ADMIN` over a set of network namespaces it owns, which a rootless user namespace
+/// grants over namespaces it creates itself:
+///
+/// ```text
+/// unshare --net --map-root-user -- \
+///     cargo test -p ntkd --offline --test andna_e2e -- --ignored
+/// ```
+///
+/// Not run by default `cargo test` — see `#[ignore]`.
+#[ignore = "requires the equivalent of CAP_NET_ADMIN over its own network namespaces"]
+#[tokio::test]
+async fn hostname_registered_on_one_real_daemon_resolves_from_a_different_real_daemon() {
+    run_two_daemon_e2e(
+        Scenario {
+            segment: "andnae2e",
+            dev_a: "andna-e2e-a",
+            dev_b: "andna-e2e-b",
+            id_a: 701,
+            id_b: 702,
+        },
+        ntk_proto::hybrid::HybridSigningKey::Legacy(SigningKey::from_bytes(&[42u8; 32])),
+    )
+    .await;
+}
+
+/// Same real-socket, real-kernel scenario, but node A signs its registration with the
+/// ed25519 ‖ ML-DSA-65 **hybrid** key (`ntk_proto::hybrid`): the record travels over the
+/// real `PeersRpcHandler` round trip with `pq_owner_key`/`pq_signature` in the additive
+/// protobuf fields, and node B's hash-node acceptance proves the post-quantum half
+/// verifies end to end (a record whose PQ half failed verification is rejected at
+/// `RegisterRequest::verify` — `ntk-andna/src/record.rs`). Not run by default
+/// `cargo test` — see `#[ignore]`.
+#[ignore = "requires the equivalent of CAP_NET_ADMIN over its own network namespaces"]
+#[tokio::test]
+async fn hybrid_signed_registration_resolves_from_a_different_real_daemon() {
+    run_two_daemon_e2e(
+        Scenario {
+            segment: "andnae2ehyb",
+            dev_a: "andna-e2e2-a",
+            dev_b: "andna-e2e2-b",
+            id_a: 703,
+            id_b: 704,
+        },
+        ntk_proto::hybrid::HybridSigningKey::from_seeds([42u8; 32], Some([43u8; 32])),
+    )
+    .await;
 }

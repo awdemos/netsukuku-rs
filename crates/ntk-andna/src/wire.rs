@@ -8,7 +8,9 @@
 //! `ntk_proto::v1::MethodCall` arms).
 
 use ed25519_dalek::{Signature, VerifyingKey};
+use ml_dsa::{EncodedVerifyingKey, KeyExport, MlDsa65, SignatureEncoding};
 use ntk_proto::domain::{from_typed_value, typed_value};
+use ntk_proto::hybrid::{ML_DSA_PK_LEN, ML_DSA_SIG_LEN, MlDsaSignature, MlDsaVerifyingKey};
 use ntk_proto::v1::TypedValue;
 
 use crate::counter::CounterRejected;
@@ -105,6 +107,16 @@ pub(crate) fn pack_register_request(req: &RegisterRequest) -> TypedValue {
         zero_weight: u32::from(req.zero_weight),
         snsd_records: req.snsd_records.iter().map(snsd_record_to_wire).collect(),
         signature: req.signature.to_bytes().to_vec(),
+        pq_owner_key: req
+            .pq_owner_key
+            .as_ref()
+            .map(|k| k.to_bytes().to_vec())
+            .unwrap_or_default(),
+        pq_signature: req
+            .pq_signature
+            .as_ref()
+            .map(|s| s.to_bytes().to_vec())
+            .unwrap_or_default(),
     };
     typed_value(TAG_REGISTER_REQUEST, &w)
 }
@@ -131,7 +143,42 @@ pub(crate) fn unpack_register_request(tv: &TypedValue) -> Result<RegisterRequest
             .map(snsd_record_from_wire)
             .collect::<Result<_, _>>()?,
         signature: signature_from_wire(&w.signature)?,
+        pq_owner_key: pq_key_from_wire(&w.pq_owner_key)?,
+        pq_signature: pq_signature_from_wire(&w.pq_signature)?,
     })
+}
+
+/// Empty => classical-only registration. Wrong length => rejected (the
+/// PQ half of the hybrid scheme is all-or-nothing; `RegisterRequest::
+/// verify` enforces both-or-neither across the pair).
+fn pq_key_from_wire(bytes: &[u8]) -> Result<Option<MlDsaVerifyingKey>, Error> {
+    match bytes.len() {
+        0 => Ok(None),
+        ML_DSA_PK_LEN => {
+            let arr: [u8; ML_DSA_PK_LEN] = bytes
+                .try_into()
+                .map_err(|_| Error::FieldOutOfRange("pq_owner_key"))?;
+            Ok(Some(MlDsaVerifyingKey::decode(&EncodedVerifyingKey::<
+                MlDsa65,
+            >::from(arr))))
+        }
+        _ => Err(Error::FieldOutOfRange("pq_owner_key")),
+    }
+}
+
+fn pq_signature_from_wire(bytes: &[u8]) -> Result<Option<MlDsaSignature>, Error> {
+    match bytes.len() {
+        0 => Ok(None),
+        ML_DSA_SIG_LEN => {
+            let arr: [u8; ML_DSA_SIG_LEN] = bytes
+                .try_into()
+                .map_err(|_| Error::FieldOutOfRange("pq_signature"))?;
+            MlDsaSignature::try_from(arr.as_slice())
+                .map(Some)
+                .map_err(|_| Error::InvalidSignature)
+        }
+        _ => Err(Error::FieldOutOfRange("pq_signature")),
+    }
 }
 
 pub(crate) fn pack_register_reply(
@@ -284,5 +331,58 @@ mod tests {
             Err(Error::FieldOutOfRange("zero_weight"))
         ));
         assert_eq!(weight_from_wire(u32::from(MAX_WEIGHT), "w").unwrap(), 127);
+    }
+
+    #[test]
+    fn a_hybrid_registration_survives_the_wire_round_trip() {
+        use ml_dsa::KeyExport;
+        use ntk_common::{Naddr, Topology};
+        use ntk_proto::hybrid::HybridSigningKey;
+        let key = HybridSigningKey::from_seeds([0x41; 32], Some([0x42; 32]));
+        let req = RegisterRequest::sign(
+            &key,
+            Hostname::new("wirehybrid").unwrap(),
+            Naddr::new(Topology::new([8]).unwrap(), [0]).unwrap(),
+            7,
+            1700000000,
+            16,
+            1,
+            Vec::new(),
+        )
+        .unwrap();
+        let back = unpack_register_request(&pack_register_request(&req)).expect("unpack");
+        back.verify()
+            .expect("round-tripped hybrid registration verifies");
+        assert_eq!(back.owner_key, req.owner_key);
+        assert_eq!(
+            back.pq_owner_key.map(|k| k.to_bytes().to_vec()),
+            req.pq_owner_key.map(|k| k.to_bytes().to_vec()),
+        );
+        assert!(back.pq_signature.is_some());
+    }
+
+    #[test]
+    fn a_wrong_length_pq_key_on_the_wire_is_rejected() {
+        use ntk_common::{Naddr, Topology};
+        let naddr = Naddr::new(Topology::new([8]).unwrap(), [0]).unwrap();
+        let w = wire::RegisterRequest {
+            hostname: "badpq".to_owned(),
+            owner_key: vec![0x11; 32],
+            owner_naddr: vec![(&naddr).into()],
+            sequence: 1,
+            timestamp_unix: 1700000000,
+            zero_priority: 16,
+            zero_weight: 1,
+            snsd_records: Vec::new(),
+            signature: vec![0x22; 64],
+            pq_owner_key: vec![0u8; 100], // neither 0 nor ML_DSA_PK_LEN
+            pq_signature: Vec::new(),
+        };
+        let err = unpack_register_request(&typed_value(TAG_REGISTER_REQUEST, &w))
+            .expect_err("wrong-length pq_owner_key must be rejected");
+        assert!(
+            matches!(err, Error::FieldOutOfRange("pq_owner_key")),
+            "{err:?}"
+        );
     }
 }

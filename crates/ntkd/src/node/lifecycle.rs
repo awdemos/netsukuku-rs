@@ -685,7 +685,7 @@ async fn bootstrap_generation<K>(
     // Reloaded fresh at every generation (including a migration) rather than persisted across
     // them: `andna_key::load_or_generate` is idempotent against the same path, and a migration is
     // rare enough that the extra file read is immaterial.
-    signing_key: Option<ed25519_dalek::SigningKey>,
+    signing_key: Option<ntk_proto::hybrid::HybridSigningKey>,
     require_auth: bool,
     // A retiring generation's exported Coordinator state, or `None` on a first boot. See
     // `services::spawn`'s own parameter doc; `migrate` captures this from the outgoing
@@ -1074,7 +1074,7 @@ struct SteadyStateCtx<K> {
     /// This node's RPC-identity signing key, if configured — reused by [`migrate`]'s own
     /// `bootstrap_generation` call so a negotiated re-address keeps signing outbound
     /// origin-auth requests with the same identity.
-    signing_key: Option<ed25519_dalek::SigningKey>,
+    signing_key: Option<ntk_proto::hybrid::HybridSigningKey>,
     require_auth: bool,
     /// Numbered routing-table/rule-priority pool for this process's identity generations,
     /// constructed once in [`run`] and kept for the process's whole life. The main identity's

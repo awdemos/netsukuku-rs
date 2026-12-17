@@ -304,6 +304,7 @@ pub async fn serve<K>(
     node: Arc<RunningNode<K>>,
     net: Arc<NetworkInfo>,
     andna_key_path: Option<std::path::PathBuf>,
+    scheme: crate::kernel::config::SigningScheme,
     cancel: CancellationToken,
 ) -> anyhow::Result<()>
 where
@@ -324,7 +325,8 @@ where
                 let andna_key_path = andna_key_path.clone();
                 tokio::spawn(async move {
                     if let Err(err) =
-                        handle_connection(stream, &node, &net, andna_key_path.as_deref()).await
+                        handle_connection(stream, &node, &net, andna_key_path.as_deref(), scheme)
+                            .await
                     {
                         tracing::debug!(error = %format!("{err:#}"), "status: connection failed");
                     }
@@ -339,6 +341,7 @@ async fn handle_connection<K>(
     node: &RunningNode<K>,
     net: &NetworkInfo,
     andna_key_path: Option<&Path>,
+    scheme: crate::kernel::config::SigningScheme,
 ) -> anyhow::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -381,7 +384,7 @@ async fn handle_connection<K>(
     let text = match (command, arg) {
         ("status", "") => toml::to_string(&report(node, net.is_bootstrapped())),
         ("andna-register", hostname) if !hostname.is_empty() => {
-            match andna_register(node, andna_key_path, hostname).await {
+            match andna_register(node, andna_key_path, scheme, hostname).await {
                 Ok(reply) => toml::to_string(&reply),
                 Err(error) => toml::to_string(&ErrorReply { error }),
             }
@@ -409,13 +412,15 @@ async fn handle_connection<K>(
 async fn andna_register<K>(
     node: &RunningNode<K>,
     andna_key_path: Option<&Path>,
+    scheme: crate::kernel::config::SigningScheme,
     hostname: &str,
 ) -> Result<AndnaRegisterReply, String> {
     let hostname = Hostname::new(hostname).map_err(|err| err.to_string())?;
     let key_path = andna_key_path.ok_or_else(|| {
         "andna_key_path is not configured; ANDNA registration is refused".to_string()
     })?;
-    let signing_key = andna_key::load_or_generate(key_path).map_err(|err| err.to_string())?;
+    let signing_key =
+        andna_key::load_or_generate_with(key_path, scheme).map_err(|err| err.to_string())?;
     let (andna, owner_naddr) = {
         let generation = node.generation.borrow();
         (generation.andna.clone(), generation.qspn.my_naddr().clone())
@@ -683,7 +688,9 @@ mod andna_socket_tests {
         let listener = UnixListener::bind(&socket_path).unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_connection(stream, &node, &net, None).await.unwrap();
+            handle_connection(stream, &node, &net, None, Default::default())
+                .await
+                .unwrap();
         });
         let client = UnixStream::connect(&socket_path).await.unwrap();
         let (client_read, mut client_write) = client.into_split();
@@ -723,6 +730,7 @@ mod andna_socket_tests {
             node,
             net,
             Some(key.clone()),
+            Default::default(),
             server_cancel,
         ));
 
@@ -769,7 +777,9 @@ mod andna_socket_tests {
         let listener = UnixListener::bind(&socket_path).unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_connection(stream, &node, &net, None).await.unwrap();
+            handle_connection(stream, &node, &net, None, Default::default())
+                .await
+                .unwrap();
         });
         let client = UnixStream::connect(&socket_path).await.unwrap();
         let (client_read, mut client_write) = client.into_split();

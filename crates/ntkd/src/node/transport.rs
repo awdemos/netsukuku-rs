@@ -127,7 +127,10 @@ pub async fn start(
     });
     let my_id = NodeId::generate();
     let signing_key = match config.node_key_path() {
-        Some(path) => Some(crate::node::andna_key::load_or_generate(path)?),
+        Some(path) => Some(crate::node::andna_key::load_or_generate_with(
+            path,
+            config.signing_scheme(),
+        )?),
         None => None,
     };
     let neighborhood_config = NeighborhoodConfig {

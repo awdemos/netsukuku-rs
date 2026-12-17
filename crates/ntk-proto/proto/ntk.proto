@@ -78,6 +78,17 @@ message Auth {
   // 64-byte ed25519 signature over `ntk_proto::auth`'s canonical encoding
   // of (method, payload, sequence). Never covers itself.
   bytes signature = 3;
+  // Post-quantum hybrid extension (FIPS 204 ML-DSA-65), optional: both
+  // fields present => the `signature` is accompanied by a second signature
+  // over the *same* canonical bytes under the ML-DSA key in `pq_signer_key`.
+  // Both absent => classical ed25519-only auth, exactly as before this
+  // existed. Additive on purpose: an older peer ignores fields 4/5 and the
+  // ed25519 portion still verifies, so a hybrid signer and a classical
+  // receiver interoperate during rolling upgrades (see `ntk_proto::hybrid`
+  // for the scheme, its downgrade semantics, and why it deviates from the
+  // upstream Vala implementation, which has no post-quantum support).
+  bytes pq_signer_key = 4;
+  bytes pq_signature = 5;
 }
 
 // ---------------------------------------------------------------------------

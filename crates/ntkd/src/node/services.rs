@@ -175,7 +175,7 @@ pub async fn spawn(
     // opts this generation's `ntk_peerservices::Handle` into signing its own outbound
     // origin-auth requests (`ntk_peerservices::Handle::with_signing_key`). `None` leaves
     // every outbound `PeerMessageForwarder::auth` unset, exactly today's wire shape.
-    signing_key: Option<ed25519_dalek::SigningKey>,
+    signing_key: Option<ntk_proto::hybrid::HybridSigningKey>,
     // `NtkdConfig::require_auth` — gates this generation's servant-side origin-auth
     // enforcement (`ntk_peerservices::Config::require_auth`).
     require_auth: bool,

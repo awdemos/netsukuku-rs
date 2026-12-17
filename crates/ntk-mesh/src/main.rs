@@ -100,6 +100,15 @@ struct Args {
     port_base: u16,
 
     /// Directory for per-node configs, status sockets and ANDNA keys. Created if absent.
+    /// Signature scheme for freshly generated (or in-place upgraded) node key files:
+    /// `ed25519` (default — byte-identical wire output to before the hybrid scheme
+    /// existed) or `hybrid-ml-dsa-65` (ed25519 ‖ ML-DSA-65, FIPS 204; see
+    /// `ntk_proto::hybrid`). Existing key files keep their on-disk format — loading is
+    /// format-driven; this only decides what a *missing* file generates and whether an
+    /// existing 32-byte legacy file is upgraded in place (ed25519 seed preserved, so
+    /// identity and hostname ownership survive the switch).
+    #[arg(long, default_value = "ed25519")]
+    signing_scheme: String,
     #[arg(long, default_value = "/tmp/ntk-mesh")]
     state_dir: PathBuf,
 
@@ -447,18 +456,26 @@ fn write_config(spec: &NodeSpec, args: &Args) -> Result<()> {
         .trim()
         .parse()
         .with_context(|| "arc monitor max ms must be a number")?;
+    let scheme_toml = match args.signing_scheme.as_str() {
+        "ed25519" => "ed25519",
+        "hybrid-ml-dsa-65" => "hybrid-ml-dsa-65",
+        other => anyhow::bail!(
+            "--signing-scheme must be \"ed25519\" or \"hybrid-ml-dsa-65\", got \"{other}\""
+        ),
+    };
     let network_id_toml = match args.network_id {
         Some(id) => format!("\nnetwork_id = {id}"),
         None => String::new(),
     };
     let text = format!(
-        "gsizes = [{}]\nnics = [\"{}\"]\nport = {}\ninitial_position = [{}]\nandna_key_path = \"{}\"\nnode_key_path = \"{}\"{network_id_toml}\n\n[neighborhood_timing]\nradar_interval_ms = {}\narc_monitor_min_ms = {}\narc_monitor_max_ms = {}\n",
+        "gsizes = [{}]\nnics = [\"{}\"]\nport = {}\ninitial_position = [{}]\nandna_key_path = \"{}\"\nnode_key_path = \"{}\"\nsigning_scheme = \"{}\"{network_id_toml}\n\n[neighborhood_timing]\nradar_interval_ms = {}\narc_monitor_min_ms = {}\narc_monitor_max_ms = {}\n",
         args.gsizes,
         spec.dev,
         spec.port,
         position_toml,
         spec.andna_key_path.display(),
         spec.node_key_path.display(),
+        scheme_toml,
         args.radar_interval_ms,
         arc_min,
         arc_max,

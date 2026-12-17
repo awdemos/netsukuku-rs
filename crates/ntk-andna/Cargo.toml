@@ -20,6 +20,7 @@ ntk-common.workspace = true
 ntk-proto.workspace = true
 ntk-peerservices.workspace = true
 ed25519-dalek = { workspace = true, features = ["rand_core"] }
+ml-dsa.workspace = true
 blake3.workspace = true
 rand.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "macros", "time"] }

@@ -57,6 +57,7 @@ proptest = "1"
 # so the default public API is not widened just to be measurable.
 criterion = "0.8"
 ed25519-dalek = "3"
+ml-dsa = "0.1"
 blake3 = "1.8"
 rand = "0.10"
 # Wireless (nl80211) — test fixtures only, so the `mac80211_hwsim` rung configures radios over

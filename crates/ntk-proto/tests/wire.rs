@@ -384,6 +384,8 @@ fn envelope_without_auth_is_wire_compatible() {
         signer_key: vec![9; 32],
         sequence: 3,
         signature: vec![8; 64],
+        pq_signer_key: Vec::new(),
+        pq_signature: Vec::new(),
     };
     let authenticated_bytes = envelope.clone().with_auth(auth).encode_to_vec();
     assert_ne!(bytes, authenticated_bytes);
@@ -400,6 +402,8 @@ fn envelope_with_auth_round_trips() {
         signer_key: vec![1; 32],
         sequence: 9,
         signature: vec![2; 64],
+        pq_signer_key: Vec::new(),
+        pq_signature: Vec::new(),
     };
     let envelope = Envelope::request(
         ProtocolVersion::CURRENT,

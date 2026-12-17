@@ -25,8 +25,9 @@
 //! consulted by the handler.
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use ntk_proto::domain::{from_typed_value, typed_value};
+use ntk_proto::hybrid::HybridSigningKey;
 use ntk_proto::v1::response_payload::Value as ResponseValue;
 use ntk_proto::v1::{
     Auth, CallerContext, Empty, ErrorDomain, MethodCall, RemoteError, ResponsePayload, TypedValue,
@@ -148,7 +149,7 @@ pub(crate) const METHOD_NOP: &str = "ntk-neighborhood/nop";
 /// message this node ever sends must draw from the same counter regardless of which of the 5
 /// methods it is or which task produced it.
 pub(crate) fn sign_call(
-    key: Option<&SigningKey>,
+    key: Option<&HybridSigningKey>,
     sequence: &AtomicU64,
     method: &str,
     call: &MethodCall,
@@ -191,8 +192,8 @@ pub(crate) fn verify_auth(
 mod tests {
     use super::*;
 
-    fn key(seed: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed; 32])
+    fn key(seed: u8) -> HybridSigningKey {
+        HybridSigningKey::Legacy(ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
     }
 
     fn sample_call() -> MethodCall {
@@ -222,7 +223,7 @@ mod tests {
     #[test]
     fn sign_call_then_verify_auth_round_trips_for_every_method_constant() {
         let signing_key = key(1);
-        let verifying_key = signing_key.verifying_key();
+        let verifying_key = signing_key.ed25519().verifying_key();
         let call = sample_call();
         for method in [
             METHOD_HERE_I_AM,

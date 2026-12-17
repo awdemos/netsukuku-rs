@@ -1619,8 +1619,8 @@ mod origin_auth_tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use ed25519_dalek::SigningKey;
     use ntk_common::{Naddr, Topology};
+    use ntk_proto::hybrid::HybridSigningKey;
     use tokio_util::sync::CancellationToken;
 
     use super::*;
@@ -1630,8 +1630,8 @@ mod origin_auth_tests {
     use crate::service::PeerService;
     use crate::stub::{GetRequestError, RoutingEnv, StubCallError};
 
-    fn key(seed: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed; 32])
+    fn key(seed: u8) -> HybridSigningKey {
+        HybridSigningKey::Legacy(ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
     }
 
     fn tv(payload: &[u8]) -> TypedValue {
@@ -2153,6 +2153,8 @@ mod origin_auth_tests {
         let (servant_handle, cancel) = servant(&topology, false, service, env).await;
 
         let garbage_auth = ntk_proto::v1::Auth {
+            pq_signer_key: Vec::new(),
+            pq_signature: Vec::new(),
             signer_key: vec![0u8; 3],
             sequence: 0,
             signature: vec![0u8; 3],

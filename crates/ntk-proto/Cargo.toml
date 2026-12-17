@@ -26,6 +26,7 @@ prost.workspace = true
 ntk-common.workspace = true
 thiserror.workspace = true
 ed25519-dalek.workspace = true
+ml-dsa.workspace = true
 blake3.workspace = true
 
 [dev-dependencies]

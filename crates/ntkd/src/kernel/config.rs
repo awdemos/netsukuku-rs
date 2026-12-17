@@ -17,6 +17,21 @@ use std::time::Duration;
 use ntk_common::Topology;
 use ntk_neighborhood::NeighborhoodTiming;
 
+/// Which signature scheme freshly generated (or in-place upgraded) key
+/// files use. See [`crate::node::andna_key`] for the on-disk formats and
+/// [`ntk_proto::hybrid`] for the scheme itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SigningScheme {
+    /// ed25519 only — the historical scheme, and the default: a node that
+    /// has not opted in produces byte-identical wire output to before the
+    /// hybrid scheme existed.
+    #[default]
+    Ed25519,
+    /// ed25519 ‖ ML-DSA-65 hybrid (FIPS 204).
+    HybridMlDsa65,
+}
+
 /// The daemon's on-disk configuration: hierarchy shape, monitored interfaces, and RPC port.
 ///
 /// Mirrors upstream's `configuration()` output (`naddr`'s topology, `devs`) plus the one port
@@ -45,6 +60,17 @@ pub struct NtkdConfig {
     /// `None` (the default) leaves outbound traffic unsigned — the vanilla-reference behaviour.
     #[serde(default)]
     node_key_path: Option<std::path::PathBuf>,
+    /// Signature scheme for *generated* and *upgraded* key files (see
+    /// [`crate::node::andna_key`]): `ed25519` (default — byte-identical
+    /// wire output to before the hybrid scheme existed) or
+    /// `hybrid-ml-dsa-65` (ed25519 ‖ ML-DSA-65, FIPS 204; see
+    /// [`ntk_proto::hybrid`]). Loading is format-driven and ignores this
+    /// knob — an existing hybrid file always loads hybrid; the scheme only
+    /// decides what a missing file generates and whether an existing
+    /// 32-byte legacy file is upgraded in place (ed25519 seed preserved,
+    /// so identity and hostname ownership survive the switch).
+    #[serde(default)]
+    signing_scheme: SigningScheme,
     /// Reject inbound RPCs that carry no valid `ntk_proto::auth` block.
     ///
     /// Defaults to `false`, which is the only setting interoperable with an unmodified upstream
@@ -183,6 +209,12 @@ impl NtkdConfig {
     /// Path to this node's persisted RPC-identity signing-key seed, if configured.
     pub fn node_key_path(&self) -> Option<&Path> {
         self.node_key_path.as_deref()
+    }
+
+    /// The configured [`SigningScheme`] (default: [`SigningScheme::Ed25519`]).
+    #[must_use]
+    pub fn signing_scheme(&self) -> SigningScheme {
+        self.signing_scheme
     }
 
     /// Whether inbound RPCs lacking a valid authentication block must be rejected.

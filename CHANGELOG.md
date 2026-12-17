@@ -6,6 +6,24 @@ released in lockstep, so they always share a version even when only some of them
 
 ## [Unreleased]
 
+### Added
+
+- **Post-quantum hybrid signing (ed25519 ‖ ML-DSA-65, FIPS 204), opt-in per node** — new
+  `ntk_proto::hybrid` module (`HybridSigningKey`, versioned seed-blob format) and additive
+  protobuf fields: `Auth.pq_signer_key`/`Auth.pq_signature` (RPC hop/origin auth) and
+  `RegisterRequest.pq_owner_key`/`pq_signature` (ANDNA records). Both signatures cover the
+  *same* canonical bytes; a verifier requires both when the PQ material is present and
+  rejects a lone PQ field as a forged downgrade. The 32-byte ed25519 key remains the
+  identity everywhere (`SequenceGuard`, record ownership, renewal continuity), so stripping
+  the PQ half degrades *assurance*, never ownership, and older peers ignore the unknown
+  fields — hybrid signers and classical peers interoperate during a rolling upgrade. New
+  `signing_scheme` config knob (`ed25519` default — byte-identical wire output — or
+  `hybrid-ml-dsa-65`) plus `ntk-mesh --signing-scheme`; key files are format-driven on
+  load, and an existing 32-byte legacy file upgrades in place under the hybrid scheme with
+  the ed25519 seed preserved. Hybrid e2e coverage:
+  `hybrid_signed_registration_resolves_from_a_different_real_daemon` (privileged tier).
+  Upstream (Vala) has no post-quantum support; recorded deviation.
+
 ### Fixed
 
 - **`ntk-peerservices`: `replicate` escapes a self-answering empty local store.** When the hash

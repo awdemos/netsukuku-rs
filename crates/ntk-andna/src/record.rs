@@ -28,8 +28,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
+use ml_dsa::Keypair;
 use ntk_common::Naddr;
+use ntk_proto::hybrid::{HybridSigningKey, MlDsaSignature, MlDsaVerifyingKey};
 
 use crate::error::Error;
 use crate::hostname::Hostname;
@@ -87,6 +89,15 @@ pub struct RegisterRequest {
     pub snsd_records: Vec<SnsdRecord>,
     /// Ed25519 signature over `RegisterRequest::signing_bytes`.
     pub signature: Signature,
+    /// ML-DSA-65 verifying key accompanying `signature` when the
+    /// registrant signs hybrid (`ntk_proto::hybrid`). `None` => the
+    /// registration is classical ed25519-only. Additive wire fields: an
+    /// older hash node ignores them and the ed25519 signature still
+    /// verifies (see `andna.proto`'s `RegisterRequest` doc comment).
+    pub pq_owner_key: Option<MlDsaVerifyingKey>,
+    /// ML-DSA-65 signature over the *same* `signing_bytes` as
+    /// [`RegisterRequest::signature`], or `None` for classical-only.
+    pub pq_signature: Option<MlDsaSignature>,
 }
 
 impl RegisterRequest {
@@ -98,7 +109,7 @@ impl RegisterRequest {
     /// entry; [`Error::WeightTooLarge`] if `zero_weight` exceeds [`crate::snsd::MAX_WEIGHT`].
     #[allow(clippy::too_many_arguments)]
     pub fn sign(
-        signing_key: &SigningKey,
+        signing_key: &HybridSigningKey,
         hostname: Hostname,
         owner_naddr: Naddr,
         sequence: u64,
@@ -113,7 +124,7 @@ impl RegisterRequest {
         if zero_weight > crate::snsd::MAX_WEIGHT {
             return Err(Error::WeightTooLarge(zero_weight));
         }
-        let owner_key = signing_key.verifying_key();
+        let owner_key = signing_key.ed25519().verifying_key();
         let mut unsigned = Self {
             hostname,
             owner_key,
@@ -124,9 +135,15 @@ impl RegisterRequest {
             zero_weight,
             snsd_records,
             signature: Signature::from_bytes(&[0u8; 64]),
+            pq_owner_key: None,
+            pq_signature: None,
         };
-        let signature = signing_key.sign(&unsigned.signing_bytes());
-        unsigned.signature = signature;
+        let bytes = unsigned.signing_bytes();
+        unsigned.signature = signing_key.ed25519().sign(&bytes);
+        if let Some(ml) = signing_key.ml_dsa() {
+            unsigned.pq_owner_key = Some(ml.verifying_key());
+            unsigned.pq_signature = Some(ml.sign(&bytes));
+        }
         Ok(unsigned)
     }
 
@@ -162,9 +179,24 @@ impl RegisterRequest {
     /// # Errors
     /// [`Error::InvalidSignature`] if the signature does not match.
     pub fn verify(&self) -> Result<(), Error> {
+        let bytes = self.signing_bytes();
         self.owner_key
-            .verify(&self.signing_bytes(), &self.signature)
-            .map_err(|_| Error::InvalidSignature)
+            .verify(&bytes, &self.signature)
+            .map_err(|_| Error::InvalidSignature)?;
+        // Post-quantum attestation layer (see `ntk_proto::hybrid`): both
+        // PQ fields present => the ML-DSA-65 signature must verify over
+        // the *same* bytes. Exactly one present => malformed (or forged
+        // downgrade), rejected. Both absent => classical-only, as before.
+        match (&self.pq_owner_key, &self.pq_signature) {
+            (None, None) => {}
+            (Some(pq_key), Some(pq_sig)) => {
+                pq_key
+                    .verify(&bytes, pq_sig)
+                    .map_err(|_| Error::InvalidSignature)?;
+            }
+            _ => return Err(Error::InvalidSignature),
+        }
+        Ok(())
     }
 }
 
@@ -426,13 +458,15 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
+    use ml_dsa::SignatureEncoding;
     use ntk_common::Topology;
 
     fn naddr(pos: u32) -> Naddr {
         Naddr::new(Topology::new([8]).unwrap(), [pos]).unwrap()
     }
 
-    fn signed(key: &SigningKey, name: &str, seq: u64, now: u64) -> RegisterRequest {
+    fn signed(key: &HybridSigningKey, name: &str, seq: u64, now: u64) -> RegisterRequest {
         RegisterRequest::sign(
             key,
             Hostname::new(name).unwrap(),
@@ -446,8 +480,12 @@ mod tests {
         .unwrap()
     }
 
-    fn key(seed: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed; 32])
+    fn key(seed: u8) -> HybridSigningKey {
+        HybridSigningKey::Legacy(SigningKey::from_bytes(&[seed; 32]))
+    }
+
+    fn hybrid_key(seed: u8) -> HybridSigningKey {
+        HybridSigningKey::from_seeds([seed; 32], Some([seed.wrapping_add(64); 32]))
     }
 
     #[test]
@@ -779,5 +817,60 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(out, RegisterOutcome::Registered { .. }));
+    }
+
+    #[test]
+    fn a_hybrid_registration_verifies_and_stays_owned_by_the_ed25519_key() {
+        let key = hybrid_key(40);
+        let req = signed(&key, "hybridname", 1, 1000);
+        req.verify().expect("hybrid registration verifies");
+        // Identity continuity: the record's owner is still the ed25519 key,
+        // so renewal/ownership tracking is scheme-independent.
+        assert_eq!(req.owner_key, key.ed25519().verifying_key());
+        assert!(req.pq_owner_key.is_some() && req.pq_signature.is_some());
+    }
+
+    #[test]
+    fn a_tampered_post_quantum_half_of_a_registration_fails() {
+        let key = hybrid_key(41);
+        let mut req = signed(&key, "hybridname", 1, 1000);
+        let mut bytes = req
+            .pq_signature
+            .as_ref()
+            .expect("hybrid sig present")
+            .to_bytes()
+            .to_vec();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        // A flipped byte either decodes to a different (invalid)
+        // signature or fails decoding outright — either way it must end
+        // in rejection, never acceptance. `.ok()` maps the decode
+        // failure to a missing PQ signature, which `verify` rejects as
+        // an incomplete hybrid attestation.
+        req.pq_signature = ntk_proto::hybrid::MlDsaSignature::try_from(bytes.as_slice()).ok();
+        assert!(req.verify().is_err(), "tampered PQ half must not verify");
+    }
+
+    #[test]
+    fn a_stripped_hybrid_registration_still_verifies_as_classical() {
+        // Documented downgrade semantics (ntk_proto::hybrid): removing the
+        // PQ attestation leaves a valid classical registration — assurance
+        // loss, not ownership loss.
+        let key = hybrid_key(42);
+        let mut req = signed(&key, "hybridname", 1, 1000);
+        req.pq_owner_key = None;
+        req.pq_signature = None;
+        req.verify().expect("classical fallback verifies");
+    }
+
+    #[test]
+    fn exactly_one_post_quantum_field_is_rejected() {
+        let key = hybrid_key(43);
+        let mut req = signed(&key, "hybridname", 1, 1000);
+        req.pq_signature = None;
+        assert!(req.verify().is_err());
+        let mut req = signed(&key, "hybridname", 1, 1000);
+        req.pq_owner_key = None;
+        assert!(req.verify().is_err());
     }
 }

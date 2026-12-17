@@ -709,7 +709,7 @@ pub struct Handle {
     /// This identity's origin-auth signing key, if configured (`Handle::with_signing_key`).
     /// `None` (the default every existing caller/test still gets) leaves every outbound
     /// `contact_peer` request's `PeerMessageForwarder::auth` unset.
-    signing_key: Option<Arc<ed25519_dalek::SigningKey>>,
+    signing_key: Option<Arc<ntk_proto::hybrid::HybridSigningKey>>,
     /// Strictly-increasing per-signer sequence counter for this identity's own outbound
     /// origin-auth signatures (`ntk_proto::auth::sign`'s `sequence`). Shared (not re-created)
     /// across every `Handle::clone()` so concurrent `contact_peer` callers never reuse a
@@ -773,7 +773,7 @@ impl Handle {
     /// constructor parameter: every existing caller/test that never calls this keeps producing
     /// byte-for-byte the pre-auth `PeerMessageForwarder` shape (`auth` unset).
     #[must_use]
-    pub fn with_signing_key(mut self, signing_key: ed25519_dalek::SigningKey) -> Self {
+    pub fn with_signing_key(mut self, signing_key: ntk_proto::hybrid::HybridSigningKey) -> Self {
         self.signing_key = Some(Arc::new(signing_key));
         self
     }

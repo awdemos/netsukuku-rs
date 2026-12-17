@@ -726,7 +726,9 @@ mod tests {
             targets: std::sync::Mutex::new(Vec::new()),
         });
         let (_manager, handle) = Manager::new(substrate.clone(), Config::default());
-        let key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let key = ntk_proto::hybrid::HybridSigningKey::Legacy(
+            ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]),
+        );
 
         for (i, owner_pos) in [[0u32, 0u32], [7, 7], [3, 5]].into_iter().enumerate() {
             let owner = Naddr::new(topology.clone(), owner_pos.to_vec()).unwrap();
