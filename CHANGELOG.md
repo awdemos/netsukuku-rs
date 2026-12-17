@@ -32,7 +32,9 @@ released in lockstep, so they always share a version even when only some of them
 
 - **Noise transport encryption made reachable from config (increment 2b, `ntkd`)** —
   `[node] encryption = "noise-ik"` (default `off`, byte-identical to before) load-or-
-  generates `noise.key` beside `node_key_path` (raw 32-byte seed, `0600`, temp+rename,
+  generates `<stem>-noise.key` beside `node_key_path` (per-node by construction — a
+  single shared `noise.key` would have made every daemon in a state dir present one
+  X25519 static; caught before the encrypted rollout, regression-tested) (raw 32-byte seed, `0600`, temp+rename,
   wrong length or over-broad permissions refused), hands the identity to `TcpServer`
   (inbound enforcement), and declares its X25519 public in `Auth.noise_static` on every
   signed outbound call: `ntk_proto::auth::sign_with_noise` is the single chokepoint (the

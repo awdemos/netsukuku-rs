@@ -101,9 +101,32 @@ pub fn load_or_generate(path: &Path) -> Result<NoiseIdentity, NoiseKeyError> {
     }
 }
 
+/// The noise seed file for the node whose RPC-identity key lives at
+/// `node_key_path`: `<stem>-noise.key` beside it. Per-node *by construction* —
+/// two daemons sharing a state dir must never derive the same seed path, or
+/// they would load (or race-generate) one shared X25519 static.
+#[must_use]
+pub fn seed_path_for(node_key_path: &std::path::Path) -> std::path::PathBuf {
+    let stem = node_key_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("node");
+    node_key_path.with_file_name(format!("{stem}-noise.key"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_nodes_in_one_state_dir_get_distinct_seed_paths() {
+        let dir = std::path::Path::new("/state");
+        let n0 = seed_path_for(&dir.join("node0-node.key"));
+        let n1 = seed_path_for(&dir.join("node1-node.key"));
+        assert_ne!(n0, n1);
+        assert_eq!(n0, dir.join("node0-node-noise.key"));
+        assert_eq!(n1.parent(), Some(dir));
+    }
 
     #[test]
     fn missing_file_generates_a_persisted_seed_and_reload_is_stable() {

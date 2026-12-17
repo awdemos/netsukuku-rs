@@ -107,10 +107,10 @@ pub async fn start(
     }
     // Noise transport identity, loaded before any bind so a missing/invalid seed fails
     // startup instead of leaving sockets half-up. `off` (the default) never touches the
-    // file; `noise-ik` load-or-generates `noise.key` beside the node key.
+    // file; `noise-ik` load-or-generates `<stem>-noise.key` beside the node key.
     let noise_identity = match (config.encryption(), config.node_key_path()) {
         (crate::kernel::config::EncryptionMode::NoiseIk, Some(key_path)) => {
-            let noise_path = key_path.with_file_name("noise.key");
+            let noise_path = crate::node::noise_key::seed_path_for(key_path);
             Some(crate::node::noise_key::load_or_generate(&noise_path)?)
         }
         _ => None,
