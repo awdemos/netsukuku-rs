@@ -76,6 +76,13 @@ pub struct Arc {
     /// completes its first successful RTT measurement (see [`ArcState`]
     /// doc). Smoothing/hysteresis math lives in [`crate::cost`].
     pub cost: Option<Cost>,
+    /// The neighbour's announced X25519 Noise static public key, learned from
+    /// the signed `Auth.noise_static` declaration on its authenticated
+    /// messages (`None` until one arrives, or when transport encryption is
+    /// off fleet-wide). The dialer uses it as the [`ntk_rpc`] IK pin — see
+    /// `crate::node::stubs`. Attestation, not identity: the arc's identity
+    /// pin is [`Arc::neighbour_mac`] + the verified signer key.
+    pub noise_static: Option<[u8; 32]>,
 }
 
 impl Arc {
@@ -92,6 +99,7 @@ impl Arc {
         neighbour_mac: String,
         neighbour_nic_addr: String,
         my_dev: String,
+        noise_static: Option<[u8; 32]>,
     ) -> Self {
         Self {
             neighbour_id,
@@ -100,6 +108,7 @@ impl Arc {
             my_dev,
             state: ArcState::Discovered,
             cost: None,
+            noise_static,
         }
     }
 }

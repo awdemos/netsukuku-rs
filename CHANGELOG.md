@@ -44,6 +44,25 @@ released in lockstep, so they always share a version even when only some of them
   pin-on-dial (`connect_noise` from the neighborhood's learned pins) is the remaining
   increment-2c wiring; with `off` (the default) nothing above reads the seed file.
 
+- **Pin-on-dial: arcs carry the peer's announced Noise static and dial with a
+  handshake (increment 2c)** — `verify_auth` now returns the sender's declared
+  `Auth.noise_static` alongside the verified signer key (additive, unsigned, wrong-length
+  ignored — never an error); the neighborhood records it per-arc (`Arc.noise_static`),
+  refreshed by every authenticated message, last-writer-wins under the *same* verified
+  signer key (the identity pin already binds the arc, so a rotated transport key is a
+  rotation, not an attack) and never written by a rejected announcement. Both dial paths
+  use it: `Dialer::dial_pinned` (ArcAdded, and `LazyLinkClient::resolve`'s retry loop)
+  hands the pin to `connect_noise`, so a peer that cannot prove its static fails the
+  handshake with `RpcError::Noise` — no plaintext fallback, no dispatch. A node that has
+  not been switched on (no identity) ignores learned pins and stays plaintext, which is
+  exactly the rolling-upgrade shape: un-switched nodes keep talking to whoever they can,
+  switched nodes only talk to each other. Covered at three layers: wire extraction
+  (including the wrong-length-ignore case), manager pin recording (first announcement,
+  rotation, impostor rejection leaving the pin intact), and loopback TCP through the real
+  `TcpDialer` (correct pin round-trips, wrong pin never resolves and never reaches the
+  handler, identity-less dialer stays plaintext). With `encryption = "off"` (default) no
+  pin is ever learned and every dial is byte-identical to before.
+
 - **README rewritten around the tech story** — the opening now states what the project is
   (centreless L3 mesh; the daemon owns real kernel routing tables via netlink, no TUN, no
   `ip`/`iptables` shelling) and what distinguishes it (PQ hybrid identity, Noise IK

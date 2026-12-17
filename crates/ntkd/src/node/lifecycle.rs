@@ -248,6 +248,25 @@ pub trait Dialer: Send + Sync {
         let _ = device;
         self.dial(addr, port)
     }
+
+    /// Like [`Self::dial_via`], but the connection must complete a Noise IK
+    /// handshake pinned to `pin` — the peer's announced X25519 static, learned
+    /// from its signed `Auth.noise_static` (see `ntk_neighborhood::Arc`).
+    ///
+    /// A dialer holding no identity (encryption off) falls back to a plaintext
+    /// connect: the pin is then informational, matching a rolling upgrade where
+    /// this node has not been switched on yet. The default ignores the pin —
+    /// fakes and test dialers have no handshake to prove.
+    fn dial_pinned(
+        &self,
+        addr: &str,
+        port: u16,
+        device: Option<&str>,
+        pin: [u8; 32],
+    ) -> BoxFuture<'_, Option<Arc<dyn RpcClient>>> {
+        let _ = (device, pin);
+        self.dial(addr, port)
+    }
 }
 
 /// Real-transport [`Dialer`]: connects a fresh [`ntk_rpc::TcpRpcClient`] per neighbor.
@@ -255,6 +274,11 @@ pub trait Dialer: Send + Sync {
 pub struct TcpDialer {
     pub max_frame_length: usize,
     pub call_timeout: Duration,
+    /// This node's Noise identity when transport encryption is enabled
+    /// (`encryption = "noise-ik"`). `None` (the default) keeps every dial
+    /// plaintext, and [`Dialer::dial_pinned`] degrades to a plain connect —
+    /// the learned pin is then informational only.
+    pub noise: Option<std::sync::Arc<ntk_rpc::NoiseIdentity>>,
 }
 
 impl Default for TcpDialer {
@@ -262,6 +286,7 @@ impl Default for TcpDialer {
         Self {
             max_frame_length: 1 << 20,
             call_timeout: Duration::from_secs(10),
+            noise: None,
         }
     }
 }
@@ -294,6 +319,46 @@ impl Dialer for TcpDialer {
                     tracing::debug!(
                         %socket_addr, device = ?device, %error,
                         "ntkd: outbound dial attempt failed"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
+    fn dial_pinned(
+        &self,
+        addr: &str,
+        port: u16,
+        device: Option<&str>,
+        pin: [u8; 32],
+    ) -> BoxFuture<'_, Option<Arc<dyn RpcClient>>> {
+        let Some(identity) = self.noise.clone() else {
+            // Encryption off: nothing to prove, dial plaintext.
+            return self.dial_via(addr, port, device);
+        };
+        let addr = addr.to_owned();
+        let device = device.map(str::to_owned);
+        Box::pin(async move {
+            let socket_addr: std::net::SocketAddr = format!("{addr}:{port}").parse().ok()?;
+            match ntk_rpc::TcpRpcClient::connect_noise(
+                socket_addr,
+                device.as_deref(),
+                self.max_frame_length,
+                self.call_timeout,
+                &identity,
+                &pin,
+            )
+            .await
+            {
+                Ok(client) => Some(Arc::new(client) as Arc<dyn RpcClient>),
+                Err(error) => {
+                    // A wrong pin or a plaintext-only peer lands here: the
+                    // handshake fails, and the arc simply stays unresolved —
+                    // there is deliberately no plaintext retry.
+                    tracing::debug!(
+                        %socket_addr, device = ?device, %error,
+                        "ntkd: outbound Noise dial failed"
                     );
                     None
                 }
@@ -1869,10 +1934,25 @@ where
                 return;
             }
             if ctx.links.get(link).is_none()
-                && let Some(client) = ctx
-                    .dialer
-                    .dial_via(&arc.neighbour_nic_addr, ctx.config_port, Some(&arc.my_dev))
-                    .await
+                && let Some(client) = match arc.noise_static {
+                    // Learned pin: dial with the IK handshake (falls back to
+                    // plaintext inside the dialer when this node has no identity).
+                    Some(pin) => {
+                        ctx.dialer
+                            .dial_pinned(
+                                &arc.neighbour_nic_addr,
+                                ctx.config_port,
+                                Some(&arc.my_dev),
+                                pin,
+                            )
+                            .await
+                    }
+                    None => {
+                        ctx.dialer
+                            .dial_via(&arc.neighbour_nic_addr, ctx.config_port, Some(&arc.my_dev))
+                            .await
+                    }
+                }
             {
                 ctx.links.insert(link, client);
             }

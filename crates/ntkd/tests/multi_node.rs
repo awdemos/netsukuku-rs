@@ -1014,6 +1014,7 @@ async fn spawn_real_node(
             broadcasters: broadcasters.clone(),
             links: links.clone(),
             registry: registry.clone(),
+            noise: None,
         }),
         ip_route_manager: Arc::new(RealIpRouteManager {
             kernel: ntk_netlink::RealNetlink::new()?,
@@ -1548,6 +1549,7 @@ async fn spawn_real_negotiating_node(
             broadcasters: broadcasters.clone(),
             links: links.clone(),
             registry: registry.clone(),
+            noise: None,
         }),
         ip_route_manager: Arc::new(RealIpRouteManager {
             kernel: ntk_netlink::RealNetlink::new()?,

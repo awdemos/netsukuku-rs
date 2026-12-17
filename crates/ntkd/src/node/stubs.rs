@@ -90,6 +90,10 @@ pub struct NeighborhoodStubFactoryAdapter {
     pub broadcasters: std::collections::HashMap<String, Arc<ntk_rpc::UdpBroadcaster>>,
     pub links: Arc<PeerLinks>,
     pub registry: Arc<LinkRegistry>,
+    /// This node's Noise identity when transport encryption is enabled; handed
+    /// to every [`LazyLinkClient`] so a pinned arc dials with a handshake
+    /// instead of plaintext. `None` keeps all dials plaintext.
+    pub noise: Option<Arc<ntk_rpc::NoiseIdentity>>,
 }
 
 impl ntk_neighborhood::NeighborhoodStubFactory for NeighborhoodStubFactoryAdapter {
@@ -111,6 +115,8 @@ impl ntk_neighborhood::NeighborhoodStubFactory for NeighborhoodStubFactoryAdapte
             addr: arc.neighbour_nic_addr.clone(),
             dev: arc.my_dev.clone(),
             links: self.links.clone(),
+            noise_static: arc.noise_static,
+            noise: self.noise.clone(),
         })
     }
 }
@@ -142,6 +148,10 @@ impl ntk_neighborhood::NeighborhoodStubFactory for NeighborhoodStubFactoryAdapte
 struct LazyLinkClient {
     link: LinkId,
     addr: String,
+    /// The neighbour's announced X25519 Noise static (from `Arc::noise_static`),
+    /// used as the IK pin when this node also holds an identity.
+    noise_static: Option<[u8; 32]>,
+    noise: Option<Arc<ntk_rpc::NoiseIdentity>>,
     /// This identity's own NIC (`Arc::my_dev`) the arc runs over — the egress device
     /// [`crate::node::lifecycle::Dialer::dial_via`] binds the outbound socket to, so a relay
     /// monitoring 2+ NICs dials each neighbour off the correct one instead of whichever NIC the
@@ -189,19 +199,31 @@ impl LazyLinkClient {
         let port = self.links.port().ok_or_else(|| {
             malformed("PeerLinks::set_port was never called before a neighbour needed dialing")
         })?;
-        let dialer = crate::node::lifecycle::TcpDialer::default();
+        let dialer = crate::node::lifecycle::TcpDialer {
+            noise: self.noise.clone(),
+            ..crate::node::lifecycle::TcpDialer::default()
+        };
         let deadline = tokio::time::Instant::now() + LAZY_LINK_DIAL_RETRY_BUDGET;
         let mut attempt: u32 = 0;
         loop {
             attempt += 1;
             let outcome = tokio::time::timeout(
                 LAZY_LINK_DIAL_ATTEMPT_TIMEOUT,
-                crate::node::lifecycle::Dialer::dial_via(
-                    &dialer,
-                    &self.addr,
-                    port,
-                    Some(&self.dev),
-                ),
+                match self.noise_static {
+                    Some(pin) => crate::node::lifecycle::Dialer::dial_pinned(
+                        &dialer,
+                        &self.addr,
+                        port,
+                        Some(&self.dev),
+                        pin,
+                    ),
+                    None => crate::node::lifecycle::Dialer::dial_via(
+                        &dialer,
+                        &self.addr,
+                        port,
+                        Some(&self.dev),
+                    ),
+                },
             )
             .await;
             match &outcome {

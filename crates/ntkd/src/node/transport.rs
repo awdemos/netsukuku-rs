@@ -141,6 +141,7 @@ pub async fn start(
         broadcasters: broadcasters.clone(),
         links: links.clone(),
         registry: registry.clone(),
+        noise: noise_identity.clone().map(Arc::new),
     });
     let my_id = NodeId::generate();
     let signing_key = match config.node_key_path() {
@@ -206,7 +207,10 @@ pub async fn start(
             registry,
             links,
             routing_kernel,
-            dialer: Arc::new(TcpDialer::default()),
+            dialer: Arc::new(TcpDialer {
+                noise: noise_identity.map(Arc::new),
+                ..TcpDialer::default()
+            }),
             initial_position,
             preformed,
             my_id,

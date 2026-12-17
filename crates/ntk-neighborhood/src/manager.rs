@@ -161,7 +161,7 @@ enum Command {
         sender_id: NodeId,
         sender_mac: String,
         sender_nic_addr: String,
-        verified: Option<(VerifyingKey, u64)>,
+        verified: Option<(VerifyingKey, u64, Option<[u8; 32]>)>,
         reply: oneshot::Sender<Result<ResponsePayload, RemoteError>>,
     },
     RequestArc {
@@ -172,7 +172,7 @@ enum Command {
         sender_id: NodeId,
         sender_mac: String,
         sender_nic_addr: String,
-        verified: Option<(VerifyingKey, u64)>,
+        verified: Option<(VerifyingKey, u64, Option<[u8; 32]>)>,
         reply: oneshot::Sender<Result<ResponsePayload, RemoteError>>,
     },
     CanYouExport {
@@ -180,7 +180,7 @@ enum Command {
         caller_mac: String,
         caller_nic_addr: String,
         peer_can_export: bool,
-        verified: Option<(VerifyingKey, u64)>,
+        verified: Option<(VerifyingKey, u64, Option<[u8; 32]>)>,
         reply: oneshot::Sender<Result<ResponsePayload, RemoteError>>,
     },
     RemoveArc {
@@ -191,14 +191,14 @@ enum Command {
         sender_id: NodeId,
         sender_mac: String,
         sender_nic_addr: String,
-        verified: Option<(VerifyingKey, u64)>,
+        verified: Option<(VerifyingKey, u64, Option<[u8; 32]>)>,
         reply: oneshot::Sender<Result<ResponsePayload, RemoteError>>,
     },
     Nop {
         caller_id: NodeId,
         caller_mac: String,
         caller_nic_addr: String,
-        verified: Option<(VerifyingKey, u64)>,
+        verified: Option<(VerifyingKey, u64, Option<[u8; 32]>)>,
         reply: oneshot::Sender<Result<ResponsePayload, RemoteError>>,
     },
     MonitorResult {
@@ -304,7 +304,7 @@ impl Handle {
         sender_id: NodeId,
         sender_mac: String,
         sender_nic_addr: String,
-        verified: Option<(VerifyingKey, u64)>,
+        verified: Option<(VerifyingKey, u64, Option<[u8; 32]>)>,
     ) -> Result<ResponsePayload, RemoteError> {
         self.dispatch(|reply| Command::HereIAm {
             received_on_dev,
@@ -327,7 +327,7 @@ impl Handle {
         sender_id: NodeId,
         sender_mac: String,
         sender_nic_addr: String,
-        verified: Option<(VerifyingKey, u64)>,
+        verified: Option<(VerifyingKey, u64, Option<[u8; 32]>)>,
     ) -> Result<ResponsePayload, RemoteError> {
         self.dispatch(|reply| Command::RequestArc {
             received_on_dev,
@@ -349,7 +349,7 @@ impl Handle {
         caller_mac: String,
         caller_nic_addr: String,
         peer_can_export: bool,
-        verified: Option<(VerifyingKey, u64)>,
+        verified: Option<(VerifyingKey, u64, Option<[u8; 32]>)>,
     ) -> Result<ResponsePayload, RemoteError> {
         self.dispatch(|reply| Command::CanYouExport {
             caller_id,
@@ -372,7 +372,7 @@ impl Handle {
         sender_id: NodeId,
         sender_mac: String,
         sender_nic_addr: String,
-        verified: Option<(VerifyingKey, u64)>,
+        verified: Option<(VerifyingKey, u64, Option<[u8; 32]>)>,
     ) -> Result<ResponsePayload, RemoteError> {
         self.dispatch(|reply| Command::RemoveArc {
             received_on_dev,
@@ -393,7 +393,7 @@ impl Handle {
         caller_id: NodeId,
         caller_mac: String,
         caller_nic_addr: String,
-        verified: Option<(VerifyingKey, u64)>,
+        verified: Option<(VerifyingKey, u64, Option<[u8; 32]>)>,
     ) -> Result<ResponsePayload, RemoteError> {
         // Upstream's skeleton body is empty (`neighborhood.vala:619-621`) and
         // caller identity genuinely doesn't matter *there*: `nop` only needs
@@ -840,9 +840,9 @@ where
     fn authenticate(
         &mut self,
         mac: &str,
-        verified: Option<(VerifyingKey, u64)>,
+        verified: Option<(VerifyingKey, u64, Option<[u8; 32]>)>,
     ) -> Result<(), RemoteError> {
-        let Some((key, sequence)) = verified else {
+        let Some((key, sequence, noise_static)) = verified else {
             if self.require_auth {
                 return Err(wire::malformed(
                     "require_auth is enabled and this call carried no valid Auth",
@@ -864,9 +864,25 @@ where
             )),
             Some(slot @ None) => {
                 *slot = Some(key);
+                // Record the announced encryption key alongside the signer pin.
+                // Last-writer-wins by design: the signer pin above already binds
+                // this arc's identity, so a *different* noise static under the
+                // same verified key is a legitimate rotation, not an attack —
+                // the dialer simply picks up the new pin.
+                if let (Some(noise), Some(entry)) = (noise_static, self.arcs.get_mut(mac)) {
+                    entry.arc.noise_static = Some(noise);
+                }
                 Ok(())
             }
-            _ => Ok(()),
+            // Same verified key already pinned (a rotation announcement, or
+            // any later authenticated message): refresh the pin, keep the
+            // identity binding.
+            _ => {
+                if let (Some(noise), Some(entry)) = (noise_static, self.arcs.get_mut(mac)) {
+                    entry.arc.noise_static = Some(noise);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1099,7 +1115,7 @@ where
         sender_id: NodeId,
         sender_mac: String,
         sender_nic_addr: String,
-        verified: Option<(VerifyingKey, u64)>,
+        verified: Option<(VerifyingKey, u64, Option<[u8; 32]>)>,
     ) {
         if sender_id == self.my_id {
             return;
@@ -1160,11 +1176,12 @@ where
                     sender_mac.clone(),
                     sender_nic_addr.clone(),
                     received_on_dev.clone(),
+                    verified.and_then(|(_, _, noise)| noise),
                 ),
                 monitor_cancel: CancellationToken::new(),
                 created_at: tokio::time::Instant::now(),
                 consecutive_no_rtt: 0,
-                verified_key: verified.map(|(key, _)| key),
+                verified_key: verified.map(|(key, _, _)| key),
             },
         );
         self.publish_snapshot();
@@ -1233,7 +1250,7 @@ where
         sender_id: NodeId,
         sender_mac: String,
         sender_nic_addr: String,
-        verified: Option<(VerifyingKey, u64)>,
+        verified: Option<(VerifyingKey, u64, Option<[u8; 32]>)>,
     ) {
         tracing::debug!(
             my_id = ?self.my_id, mac = %sender_mac, dev = %received_on_dev, sender_id = ?sender_id,
@@ -1296,11 +1313,12 @@ where
                         sender_mac.clone(),
                         sender_nic_addr.clone(),
                         received_on_dev.clone(),
+                        verified.and_then(|(_, _, noise)| noise),
                     ),
                     monitor_cancel: CancellationToken::new(),
                     created_at: tokio::time::Instant::now(),
                     consecutive_no_rtt: 0,
-                    verified_key: verified.map(|(key, _)| key),
+                    verified_key: verified.map(|(key, _, _)| key),
                 },
             );
             if let Err(error) = self
@@ -1416,7 +1434,7 @@ where
         caller_mac: String,
         caller_nic_addr: String,
         peer_can_export: bool,
-        verified: Option<(VerifyingKey, u64)>,
+        verified: Option<(VerifyingKey, u64, Option<[u8; 32]>)>,
     ) -> Result<ResponsePayload, RemoteError> {
         let Some(entry) = self.arcs.get(&caller_mac) else {
             return Err(wire::malformed(
@@ -1496,7 +1514,7 @@ where
         caller_id: NodeId,
         caller_mac: String,
         caller_nic_addr: String,
-        verified: Option<(VerifyingKey, u64)>,
+        verified: Option<(VerifyingKey, u64, Option<[u8; 32]>)>,
     ) -> Result<ResponsePayload, RemoteError> {
         tracing::debug!(
             my_id = ?self.my_id, caller_mac = %caller_mac, caller_id = ?caller_id,
@@ -1548,7 +1566,7 @@ where
         sender_id: NodeId,
         sender_mac: String,
         sender_nic_addr: String,
-        verified: Option<(VerifyingKey, u64)>,
+        verified: Option<(VerifyingKey, u64, Option<[u8; 32]>)>,
     ) {
         if sender_id == self.my_id {
             return;
@@ -2070,6 +2088,7 @@ mod tests {
                 my_dev: dev.to_owned(),
                 state,
                 cost,
+                noise_static: None,
             },
             monitor_cancel: CancellationToken::new(),
             created_at: tokio::time::Instant::now(),
@@ -4012,6 +4031,7 @@ mod tests {
             my_dev: "eth0".to_owned(),
             state: ArcState::Established,
             cost: Some(Cost::Finite(10)),
+            noise_static: None,
         };
         let (commands, mut rx) = mpsc::unbounded_channel();
         let ctx = ArcMonitorContext {
@@ -4134,6 +4154,7 @@ mod tests {
             my_dev: "eth0".to_owned(),
             state: ArcState::Established,
             cost: Some(Cost::Finite(10)),
+            noise_static: None,
         };
         let (commands, mut rx) = mpsc::unbounded_channel();
         let ctx = ArcMonitorContext {
@@ -4324,11 +4345,69 @@ mod tests {
             peer_id,
             "bb:bb".to_owned(),
             "169.254.0.2".to_owned(),
-            Some((verifying_key, 1)),
+            Some((verifying_key, 1, None)),
         )
         .await;
 
         assert_eq!(mgr.arcs["bb:bb"].verified_key, Some(verifying_key));
+    }
+
+    #[tokio::test]
+    async fn a_verified_announcement_records_the_peers_noise_static_for_pinning() {
+        let (mut mgr, _self_rx) = test_manager(NodeId::from_raw(1).unwrap(), true);
+        mgr.nics
+            .insert("eth0".to_owned(), nic_state("aa:aa", "169.254.0.1"));
+        let peer_id = NodeId::from_raw(2).unwrap();
+        let verifying_key = auth_key(9).ed25519().verifying_key();
+        let announced = [42u8; 32];
+
+        mgr.handle_here_i_am(
+            "eth0".to_owned(),
+            peer_id,
+            "bb:bb".to_owned(),
+            "169.254.0.2".to_owned(),
+            Some((verifying_key, 1, Some(announced))),
+        )
+        .await;
+
+        assert_eq!(
+            mgr.arcs["bb:bb"].arc.noise_static,
+            Some(announced),
+            "the dialer's IK pin must come from the signed announcement"
+        );
+
+        // Rotation under the SAME verified signer key is legitimate (the
+        // identity pin already binds the arc): last announcement wins. A
+        // duplicate `here_i_am` is suppressed before auth ever runs, so the
+        // rotation rides a later non-duplicate authenticated message.
+        let rotated = [7u8; 32];
+        mgr.handle_can_you_export(
+            peer_id,
+            "bb:bb".to_owned(),
+            "169.254.0.2".to_owned(),
+            true,
+            Some((verifying_key, 2, Some(rotated))),
+        )
+        .expect("same signer key is accepted");
+        assert_eq!(mgr.arcs["bb:bb"].arc.noise_static, Some(rotated));
+
+        // A different signer key is rejected (the arc's pin is the identity,
+        // not the transport key), and the rejection must not clobber the
+        // recorded pin.
+        let impostor = auth_key(10).ed25519().verifying_key();
+        let result = mgr.handle_can_you_export(
+            peer_id,
+            "bb:bb".to_owned(),
+            "169.254.0.2".to_owned(),
+            true,
+            Some((impostor, 3, Some([99u8; 32]))),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            mgr.arcs["bb:bb"].arc.noise_static,
+            Some(rotated),
+            "a rejected announcement must not clobber the pin"
+        );
     }
 
     #[test]
@@ -4356,7 +4435,7 @@ mod tests {
             "bb:bb".to_owned(),
             "169.254.0.2".to_owned(),
             false,
-            Some((key2, 1)),
+            Some((key2, 1, None)),
         );
 
         assert!(result.is_err(), "a different key must be rejected");
@@ -4422,7 +4501,7 @@ mod tests {
             "bb:bb".to_owned(),
             "169.254.0.2".to_owned(),
             false,
-            Some((key, 1)),
+            Some((key, 1, None)),
         );
 
         assert!(result.is_ok(), "the same pinned key must be accepted");
@@ -4450,7 +4529,7 @@ mod tests {
             "bb:bb".to_owned(),
             "169.254.0.2".to_owned(),
             false,
-            Some((key, 5)),
+            Some((key, 5, None)),
         )
         .expect("the first message at sequence 5 must be accepted");
 
@@ -4459,7 +4538,7 @@ mod tests {
             "bb:bb".to_owned(),
             "169.254.0.2".to_owned(),
             false,
-            Some((key, 5)),
+            Some((key, 5, None)),
         );
         assert!(
             replayed.is_err(),
@@ -4504,7 +4583,7 @@ mod tests {
             peer_id,
             "bb:bb".to_owned(),
             "169.254.0.2".to_owned(),
-            Some((verifying_key, 1)),
+            Some((verifying_key, 1, None)),
         )
         .await;
 

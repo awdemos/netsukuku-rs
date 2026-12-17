@@ -177,17 +177,32 @@ pub(crate) fn sign_call(
 ///
 /// # Errors
 /// A [`RemoteError`] when `auth` is present but does not verify.
+/// A verified inbound signature plus the sender's announced X25519 Noise
+/// static (additive `Auth.noise_static`, `None` when absent or wrong-length).
+pub(crate) type VerifiedAuth = (VerifyingKey, u64, Option<[u8; 32]>);
+
 pub(crate) fn verify_auth(
     auth: Option<&Auth>,
     method: &str,
     payload: &[u8],
-) -> Result<Option<(VerifyingKey, u64)>, RemoteError> {
+) -> Result<Option<VerifiedAuth>, RemoteError> {
     let Some(auth) = auth else {
         return Ok(None);
     };
+    // The noise-static declaration is additive and unsigned (see `ntk.proto`):
+    // trust in it comes from the signature verified below. A wrong-length
+    // field is ignored, never an error — older/newer peers may pad differently.
+    let noise_static = match auth.noise_static.as_slice() {
+        b @ [_, ..] if b.len() == 32 => {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(b);
+            Some(key)
+        }
+        _ => None,
+    };
     let key = ntk_proto::auth::verify(auth, method, payload)
         .map_err(|error| malformed(format!("auth: {error}")))?;
-    Ok(Some((key, auth.sequence)))
+    Ok(Some((key, auth.sequence, noise_static)))
 }
 
 #[cfg(test)]
@@ -241,8 +256,38 @@ mod tests {
             let verified = verify_auth(Some(&auth), method, &call.encode_to_vec())
                 .expect("a signature sign_call just produced must verify")
                 .expect("Some(auth) must never verify to None");
-            assert_eq!(verified, (verifying_key, 1));
+            assert_eq!(verified, (verifying_key, 1, None));
         }
+    }
+
+    #[test]
+    fn verify_auth_extracts_the_announced_noise_static() {
+        let signing_key = key(36);
+        let call = sample_call();
+        let payload = call.encode_to_vec();
+        let auth = ntk_proto::auth::sign_with_noise(
+            &signing_key,
+            5,
+            METHOD_NOP,
+            &payload,
+            Some([7u8; 32]),
+        );
+        let verified = verify_auth(Some(&auth), METHOD_NOP, &payload)
+            .expect("valid signature verifies")
+            .expect("auth block present");
+        assert_eq!(
+            verified,
+            (signing_key.ed25519().verifying_key(), 5, Some([7u8; 32]))
+        );
+
+        // A wrong-length declaration is ignored, not an error: the signature
+        // still verifies and the pin simply stays unknown.
+        let mut junk = auth.clone();
+        junk.noise_static = vec![1, 2, 3];
+        let verified = verify_auth(Some(&junk), METHOD_NOP, &payload)
+            .expect("valid signature verifies")
+            .expect("auth block present");
+        assert_eq!(verified.2, None);
     }
 
     /// A signature bound to one method must never verify against a different one — the same
