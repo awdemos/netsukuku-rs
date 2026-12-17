@@ -8,7 +8,6 @@ authors.workspace = true
 repository.workspace = true
 description = "The kernel seam for netsukuku-rs: address/route/rule/link traits, RealNetlink over rtnetlink, and FakeNetlink with an ordered operation log for tests."
 readme = "README.md"
-homepage.workspace = true
 keywords = ["netsukuku", "mesh", "netlink", "kernel", "routing"]
 categories = ["network-programming", "os::linux-apis", "asynchronous"]
 
