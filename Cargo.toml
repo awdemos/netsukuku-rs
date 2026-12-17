@@ -8,7 +8,6 @@ edition = "2024"
 rust-version = "1.97"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/M0Rf30/netsukuku-rs"
-homepage = "https://github.com/M0Rf30/netsukuku-rs"
 authors = ["netsukuku-rs contributors"]
 
 # Versions verified against crates.io max_stable_version on 2026-08-23.
