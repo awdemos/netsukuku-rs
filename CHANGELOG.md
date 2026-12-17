@@ -8,6 +8,20 @@ released in lockstep, so they always share a version even when only some of them
 
 ### Added
 
+- **Noise transport-encryption core for node-to-node RPC (increment 1, `ntk-rpc`)** —
+  `Noise_IK_25519_ChaChaPoly_SHA256` identities and handshake over `snow` with default
+  features off (pure RustCrypto; no `ring`/`p256`/`pqcrypto` in the tree). `NoiseIdentity`
+  persists a 32-byte seed (public half derived by clamped base-point multiplication,
+  redacting `Debug`); the responder's static is pinned from its signed `here_i_am`
+  announcement and the initiator's static travels encrypted in message 1, giving mutual
+  authentication in two messages. The wiring is pinned byte-for-byte against the official
+  Noise test vector (vendored fixture, `crates/ntk-rpc/tests/vectors/`). Pattern choice is
+  evidence-driven: NN was the first candidate but is ephemeral-only under the spec — a
+  wrong-static attacker obtained a working transport under it (kept as a regression test
+  under IK, where rejection happens at message 1). Transport wrapping and the
+  `require_encryption` enforcement setting land in increment 2; nothing is wired into the
+  live RPC path yet, so default behaviour is unchanged.
+
 - **Post-quantum hybrid signing (ed25519 ‖ ML-DSA-65, FIPS 204), opt-in per node** — new
   `ntk_proto::hybrid` module (`HybridSigningKey`, versioned seed-blob format) and additive
   protobuf fields: `Auth.pq_signer_key`/`Auth.pq_signature` (RPC hop/origin auth) and

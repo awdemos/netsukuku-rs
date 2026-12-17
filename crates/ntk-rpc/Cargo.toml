@@ -16,6 +16,9 @@ workspace = true
 
 [dependencies]
 ntk-proto.workspace = true
+snow.workspace = true
+curve25519-dalek.workspace = true
+getrandom.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "sync", "macros", "time"] }
 tokio-util = { workspace = true, features = ["codec"] }
 futures.workspace = true
@@ -27,6 +30,9 @@ tracing.workspace = true
 
 [dev-dependencies]
 nix = { workspace = true, features = ["socket"] }
+serde = { workspace = true }
+serde_json.workspace = true
+hex.workspace = true
 tokio = { workspace = true, features = [
   "net",
   "rt",

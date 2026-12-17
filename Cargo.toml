@@ -57,6 +57,23 @@ proptest = "1"
 criterion = "0.8"
 ed25519-dalek = "3"
 ml-dsa = "0.1"
+# Noise NN transport security (node-to-node RPC encryption). Default features pull
+# in ring/p256/pqcrypto-kyber — all off; only the NN_25519_ChaChaPoly_SHA256 pattern's
+# RustCrypto providers are enabled, keeping the tree pure Rust like ml-dsa.
+snow = { version = "0.10", default-features = false, features = [
+    "std",
+    "default-resolver",
+    "use-curve25519",
+    "use-chacha20poly1305",
+    "use-sha2",
+    "use-getrandom",
+] }
+# Pinned to snow's own major versions so the tree carries one copy of each.
+curve25519-dalek = "4"
+getrandom = "0.3"
+# Test-only: the vendored official Noise vector fixture (ntk-rpc tests/vectors).
+serde_json = "1"
+hex = "0.4"
 blake3 = "1.8"
 rand = "0.10"
 # Wireless (nl80211) — test fixtures only, so the `mac80211_hwsim` rung configures radios over

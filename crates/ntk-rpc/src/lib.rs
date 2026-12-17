@@ -20,6 +20,7 @@ mod client;
 mod codec;
 mod error;
 mod fake;
+mod noise;
 mod server;
 
 pub use broadcast::UdpBroadcaster;
@@ -27,4 +28,8 @@ pub use client::{RpcClient, TcpRpcClient};
 pub use codec::EnvelopeCodec;
 pub use error::RpcError;
 pub use fake::{FailureFactory, FakeRpcClient};
+pub use noise::{
+    NOISE_PATTERN, NoiseError, NoiseIdentity, STATIC_KEY_LEN, complete_handshake,
+    handshake_initiator, handshake_responder, verify_remote_static,
+};
 pub use server::{FnHandler, RpcHandler, ServerLimits, TcpServer};
