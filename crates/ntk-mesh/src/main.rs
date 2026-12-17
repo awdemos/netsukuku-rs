@@ -109,6 +109,16 @@ struct Args {
     /// identity and hostname ownership survive the switch).
     #[arg(long, default_value = "ed25519")]
     signing_scheme: String,
+    /// Transport encryption for RPC: `off` (default — byte-identical wire
+    /// output to before transport encryption existed) or `noise-ik`
+    /// (Noise_IK_25519_ChaChaPoly_SHA256 handshake before any envelope is
+    /// read; the node's X25519 static is announced in every signed `Auth`
+    /// and pinned for dials). Each node generates `noise.key` beside its
+    /// `node_key_path` on first boot. Mixed meshes work in the rolling-upgrade
+    /// shape: un-switched nodes talk to whoever they can, switched nodes only
+    /// to each other — so switch every node to actually merge the mesh.
+    #[arg(long, default_value = "off")]
+    encryption: String,
     /// Top octet of the IPv4 space the daemons route in (default `10`, matching
     /// upstream). Move it only if the host already uses `10.0.0.0/8` — preflight warns.
     #[arg(long, default_value_t = 10)]
@@ -467,12 +477,19 @@ fn write_config(spec: &NodeSpec, args: &Args) -> Result<()> {
             "--signing-scheme must be \"ed25519\" or \"hybrid-ml-dsa-65\", got \"{other}\""
         ),
     };
+    // Same explicit-spelling discipline as the config's serde renames: the
+    // kebab-case default would only accept `noise-ik` by luck of hyphen
+    // count, so anything else is refused here rather than at daemon start.
+    let encryption_toml = match args.encryption.as_str() {
+        "off" | "noise-ik" => format!("\nencryption = \"{}\"", args.encryption),
+        other => anyhow::bail!("--encryption must be \"off\" or \"noise-ik\", got \"{other}\""),
+    };
     let network_id_toml = match args.network_id {
         Some(id) => format!("\nnetwork_id = {id}"),
         None => String::new(),
     };
     let text = format!(
-        "gsizes = [{}]\nnics = [\"{}\"]\nport = {}\ninitial_position = [{}]\nandna_key_path = \"{}\"\nnode_key_path = \"{}\"\nsigning_scheme = \"{}\"\naddress_octet = {}{network_id_toml}\n\n[neighborhood_timing]\nradar_interval_ms = {}\narc_monitor_min_ms = {}\narc_monitor_max_ms = {}\n",
+        "gsizes = [{}]\nnics = [\"{}\"]\nport = {}\ninitial_position = [{}]\nandna_key_path = \"{}\"\nnode_key_path = \"{}\"\nsigning_scheme = \"{}\"\naddress_octet = {}{encryption_toml}{network_id_toml}\n\n[neighborhood_timing]\nradar_interval_ms = {}\narc_monitor_min_ms = {}\narc_monitor_max_ms = {}\n",
         args.gsizes,
         spec.dev,
         spec.port,
