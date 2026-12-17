@@ -20,6 +20,10 @@ use ntk_neighborhood::NeighborhoodTiming;
 /// Which signature scheme freshly generated (or in-place upgraded) key
 /// files use. See [`crate::node::andna_key`] for the on-disk formats and
 /// [`ntk_proto::hybrid`] for the scheme itself.
+fn default_address_octet() -> u8 {
+    10
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
 pub enum SigningScheme {
     /// ed25519 only — the historical scheme, and the default: a node that
@@ -68,12 +72,19 @@ pub struct NtkdConfig {
     /// wire output to before the hybrid scheme existed) or
     /// `hybrid-ml-dsa-65` (ed25519 ‖ ML-DSA-65, FIPS 204; see
     /// [`ntk_proto::hybrid`]). Loading is format-driven and ignores this
-    /// knob — an existing hybrid file always loads hybrid; the scheme only
+    /// setting — an existing hybrid file always loads hybrid; the scheme only
     /// decides what a missing file generates and whether an existing
     /// 32-byte legacy file is upgraded in place (ed25519 seed preserved,
     /// so identity and hostname ownership survive the switch).
     #[serde(default)]
     signing_scheme: SigningScheme,
+    /// Top octet of the IPv4 space this daemon routes in — `10.0.0.0/8` by
+    /// default (upstream's fixed `10`, `ipv4_compute.vala`). The 24-bit topology encoding
+    /// lives entirely below it, so this only relocates the space; capacity is unchanged.
+    /// `10/8` collides constantly in practice (Docker pools, corporate VPNs, WireGuard),
+    /// and startup preflight warns on overlaps — move it if the host already uses 10/8.
+    #[serde(default = "default_address_octet")]
+    address_octet: u8,
     /// Reject inbound RPCs that carry no valid `ntk_proto::auth` block.
     ///
     /// Defaults to `false`, which is the only setting interoperable with an unmodified upstream
@@ -101,7 +112,7 @@ pub struct NtkdConfig {
     /// [`NeighborhoodTiming::default`]. Lab/demo bring-up (e.g. `ntk-mesh`) sets millisecond
     /// values so a two-node mesh converges in seconds instead of minutes; this is
     /// [`ntk_neighborhood::NeighborhoodTiming`]'s own documented seam for "never sleep the real
-    /// cadence", surfaced here because it is a per-deployment knob like `port`, not a
+    /// cadence", surfaced here because it is a per-deployment setting like `port`, not a
     /// test-only backdoor.
     #[serde(default)]
     neighborhood_timing: Option<NeighborhoodTimingConfig>,
@@ -220,6 +231,11 @@ impl NtkdConfig {
         self.signing_scheme
     }
 
+    /// See the `address_octet` field.
+    pub fn address_octet(&self) -> u8 {
+        self.address_octet
+    }
+
     /// Whether inbound RPCs lacking a valid authentication block must be rejected.
     pub fn require_auth(&self) -> bool {
         self.require_auth
@@ -328,6 +344,15 @@ mod tests {
     /// serde's kebab-case would fold `HybridMlDsa65` into `hybrid-ml-dsa65`,
     /// so the variants carry explicit renames — this test pins that contract
     /// (a deployment died on the mismatch once already).
+    #[test]
+    fn address_octet_defaults_to_ten_and_parses_when_set() {
+        let default = NtkdConfig::from_str(VALID).expect("valid config parses");
+        assert_eq!(default.address_octet(), 10);
+        let text = VALID.replace("port = 269", "port = 269\naddress_octet = 100");
+        let config = NtkdConfig::from_str(&text).expect("valid config parses");
+        assert_eq!(config.address_octet(), 100);
+    }
+
     #[test]
     fn signing_scheme_parses_the_deployed_spelling() {
         let text = r#"

@@ -466,7 +466,7 @@ async fn andna_resolve<K>(
         .map(|record| match record.target {
             SnsdTarget::Address(naddr) => ResolvedTarget {
                 target: naddr.to_string(),
-                ipv4: addressing::host_address(&naddr)
+                ipv4: addressing::host_address(&naddr, node.address_octet)
                     .ok()
                     .map(|net| net.address()),
             },

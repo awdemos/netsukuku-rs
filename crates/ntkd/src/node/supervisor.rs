@@ -144,7 +144,7 @@ pub async fn run(
     let config = NtkdConfig::load(&config_path)?;
     let andna_key_path = config.andna_key_path().map(std::path::Path::to_path_buf);
     // Copied out before `config` is moved into `transport::start`: the status server's
-    // ANDNA-registration path needs the same scheme knob the key files were generated with.
+    // ANDNA-registration path needs the same scheme setting the key files were generated with.
     let signing_scheme = config.signing_scheme();
     let nics = if cli_nics.is_empty() {
         config.nics().to_vec()

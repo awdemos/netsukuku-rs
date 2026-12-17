@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-/// Tuning knobs every domain function ([`crate::record::Cache::register`],
+/// Tuning settings every domain function ([`crate::record::Cache::register`],
 /// `crate::counter::CounterCache::try_reserve`, ...) takes explicitly rather than reading a
 /// global — construct via [`Config::default`] for this crate's own documented values, or
 /// override individual fields for tests/deployments that need different numbers.

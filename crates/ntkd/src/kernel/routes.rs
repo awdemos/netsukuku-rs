@@ -47,6 +47,7 @@ pub struct AppliedDelta {
 pub struct RouteInstaller<K> {
     kernel: K,
     my_naddr: Naddr,
+    top_octet: u8,
     table: u32,
     rule_priority: u32,
     /// Gateway endpoint for each currently-known local arc, keyed by [`ArcId`] — the arc→(via,
@@ -82,10 +83,11 @@ impl<K> RouteInstaller<K> {
 impl<K: Netlink> RouteInstaller<K> {
     /// Builds an installer for one identity, over the already-allocated `table`/`rule_priority`
     /// pair (see [`ntk_netlink::TableAllocator::acquire`]).
-    pub fn new(kernel: K, my_naddr: Naddr, table: u32, rule_priority: u32) -> Self {
+    pub fn new(kernel: K, my_naddr: Naddr, table: u32, rule_priority: u32, top_octet: u8) -> Self {
         Self {
             kernel,
             my_naddr,
+            top_octet,
             table,
             rule_priority,
             arc_endpoints: BTreeMap::new(),
@@ -140,7 +142,7 @@ impl<K: Netlink> RouteInstaller<K> {
         if self.my_naddr.is_virtual() {
             return Ok(());
         }
-        let address = addressing::host_address(&self.my_naddr)?;
+        let address = addressing::host_address(&self.my_naddr, self.top_octet)?;
         match self
             .kernel
             .add_address(&Interface::name(IDENTITY_ADDRESS_INTERFACE), address)
@@ -223,8 +225,11 @@ impl<K: Netlink> RouteInstaller<K> {
         let src = self.identity_address.map(|net| net.address());
         let mut next = BTreeMap::new();
         for entry in snapshot.levels.iter().flatten() {
-            let destination = match addressing::gnode_destination(&self.my_naddr, entry.destination)
-            {
+            let destination = match addressing::gnode_destination(
+                &self.my_naddr,
+                entry.destination,
+                self.top_octet,
+            ) {
                 Ok(destination) => destination,
                 Err(error) => {
                     tracing::warn!(
@@ -680,7 +685,7 @@ mod tests {
             name: "lo".into(),
             is_up: true,
         }]);
-        let mut installer = RouteInstaller::new(kernel, virtual_naddr.clone(), 200, 9_990);
+        let mut installer = RouteInstaller::new(kernel, virtual_naddr.clone(), 200, 9_990, 10);
 
         installer
             .install_identity()
@@ -731,6 +736,7 @@ mod tests {
             real_naddr,
             200,
             9_990,
+            10,
         );
         real_installer
             .install_identity()
@@ -759,7 +765,7 @@ mod tests {
                 is_up: true,
             },
         ]);
-        let mut installer = RouteInstaller::new(kernel, virtual_naddr, 200, 9_990);
+        let mut installer = RouteInstaller::new(kernel, virtual_naddr, 200, 9_990, 10);
         let via: Ipv4Addr = "169.254.1.1".parse().unwrap();
         installer.set_arc_endpoint(ArcId::from(1), via, Interface::name("eth0"));
 
@@ -818,7 +824,7 @@ mod tests {
             name: "lo".into(),
             is_up: true,
         }]);
-        let mut installer = RouteInstaller::new(kernel, naddr, 200, 9_990);
+        let mut installer = RouteInstaller::new(kernel, naddr, 200, 9_990, 10);
 
         let stable = HCoord::new(1, 1); // gsize(1) == 2: valid.
         let stale = HCoord::new(2, 0); // gsize(2) == 2: valid, but dropped in round 2.
@@ -928,12 +934,14 @@ mod tests {
             main_naddr,
             allocator.main_table(),
             allocator.main_rule_priority(),
+            10,
         );
         let mut bridge_installer = RouteInstaller::new(
             crate::node::kernel_handle::KernelHandle(kernel.clone()),
             bridge_naddr,
             bridge_table,
             bridge_priority,
+            10,
         );
 
         main_installer.install_identity().await.unwrap();
@@ -1003,7 +1011,7 @@ mod tests {
         let mut allocator: TableAllocator<&str> = TableAllocator::new();
         let (table, priority) = allocator.acquire("bridge").unwrap();
 
-        let mut installer = RouteInstaller::new(kernel, naddr, table, priority);
+        let mut installer = RouteInstaller::new(kernel, naddr, table, priority, 10);
         installer.install_identity().await.unwrap();
 
         assert!(matches!(
@@ -1070,7 +1078,7 @@ mod resilience_tests {
         let topology = ntk_common::Topology::new([4, 2]).unwrap();
         let naddr = Naddr::new(topology, [1, 0]).unwrap();
         let mut installer =
-            RouteInstaller::new(FakeNetlink::with_links(links()), naddr, 200, 9_990);
+            RouteInstaller::new(FakeNetlink::with_links(links()), naddr, 200, 9_990, 10);
         let via: Ipv4Addr = "169.254.1.1".parse().unwrap();
         for arc in 1..=3 {
             installer.set_arc_endpoint(ArcId::from(arc), via, Interface::name("lo"));
@@ -1166,7 +1174,8 @@ mod resilience_tests {
         installer.install_identity().await.unwrap();
         let (a, b, c) = (HCoord::new(0, 1), HCoord::new(0, 2), HCoord::new(0, 3));
         installer.apply(&snapshot(&[(c, 3)])).await.unwrap();
-        let broken = addressing::gnode_destination(&installer.my_naddr, a).unwrap();
+        let broken =
+            addressing::gnode_destination(&installer.my_naddr, a, installer.top_octet).unwrap();
         installer.kernel_ref().arm_route_failure(
             broken,
             ntk_netlink::NetlinkError::PermissionDenied("denied".into()),

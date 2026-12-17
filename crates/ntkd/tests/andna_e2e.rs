@@ -176,7 +176,7 @@ async fn node_a_body(
     .await
     .context("node A: compose real node")?;
 
-    let expected_destination = addressing::gnode_destination(&naddr(0), HCoord::new(0, 1))
+    let expected_destination = addressing::gnode_destination(&naddr(0), HCoord::new(0, 1), 10)
         .context("node A: expected destination")?;
     let (node, route_installed) =
         wait_for_route("node-a", &started, &dev_index, expected_destination).await?;
@@ -255,7 +255,7 @@ async fn node_b_body(
     .await
     .context("node B: compose real node")?;
 
-    let expected_destination = addressing::gnode_destination(&naddr(1), HCoord::new(0, 0))
+    let expected_destination = addressing::gnode_destination(&naddr(1), HCoord::new(0, 0), 10)
         .context("node B: expected destination")?;
     let (node, route_installed) =
         wait_for_route("node-b", &started, &dev_index, expected_destination).await?;

@@ -421,13 +421,17 @@ fn is_capability_probe(op: &Operation) -> bool {
 /// whatever the daemon happens to produce.
 fn expected_route(my_idx: u32, dest_pos: u32, via: Ipv4Addr, dev: &str) -> ntk_netlink::RouteSpec {
     ntk_netlink::RouteSpec {
-        destination: addressing::gnode_destination(&naddr(my_idx), HCoord::new(0, dest_pos))
+        destination: addressing::gnode_destination(&naddr(my_idx), HCoord::new(0, dest_pos), 10)
             .unwrap(),
         table: ntk_netlink::DEFAULT_MAIN_TABLE_ID,
         target: RouteTarget::Gateway {
             via,
             dev: Interface::name(dev),
-            src: Some(addressing::host_address(&naddr(my_idx)).unwrap().address()),
+            src: Some(
+                addressing::host_address(&naddr(my_idx), 10)
+                    .unwrap()
+                    .address(),
+            ),
         },
     }
 }
@@ -766,7 +770,7 @@ async fn cancellation_reaps_tasks_and_teardown_is_exact_inverse_of_install() {
     let expected_install = vec![
         Operation::AddAddress {
             interface: Interface::name("lo"),
-            network: addressing::host_address(&naddr(0)).unwrap(),
+            network: addressing::host_address(&naddr(0), 10).unwrap(),
         },
         Operation::AddRule(RuleSpec {
             table: ntk_netlink::DEFAULT_MAIN_TABLE_ID,
@@ -816,7 +820,7 @@ async fn cancellation_reaps_tasks_and_teardown_is_exact_inverse_of_install() {
         }),
         Operation::RemoveAddress {
             interface: Interface::name("lo"),
-            network: addressing::host_address(&naddr(0)).unwrap(),
+            network: addressing::host_address(&naddr(0), 10).unwrap(),
         },
     ];
     assert_eq!(
@@ -959,7 +963,7 @@ async fn bring_link_up(handle: &rtnetlink::Handle, name: &str) -> anyhow::Result
 /// Composes one real `ntkd` node against the real kernel over `dev` — the exact production
 /// wiring `ntkd::node::transport::start` uses (`RealNetlink`, a real `UdpBroadcaster`/
 /// `TcpServer`, `NeighborhoodStubFactoryAdapter`, `RealIpRouteManager`), reproduced here rather
-/// than calling `transport::start` directly because it hardcodes the two knobs this scenario
+/// than calling `transport::start` directly because it hardcodes the two settings this scenario
 /// needs to vary:
 ///
 /// - `my_id`: `transport::start` always calls [`NodeId::generate`]; this scenario wants a known,
@@ -1117,7 +1121,7 @@ async fn namespace_body(spec: &mut NamespaceSpec) -> anyhow::Result<NamespaceRep
     let observer = ntk_netlink::RealNetlink::new()
         .with_context(|| format!("{}: observer RealNetlink", spec.label))?;
     let expected_destination =
-        addressing::gnode_destination(&naddr(spec.my_idx), HCoord::new(0, spec.peer_idx))
+        addressing::gnode_destination(&naddr(spec.my_idx), HCoord::new(0, spec.peer_idx), 10)
             .with_context(|| format!("{}: expected destination", spec.label))?;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -1899,11 +1903,14 @@ async fn real_netns_two_daemons_negotiate_a_shared_network() {
     let topology = negotiation_topology();
     let old_address = addressing::host_address(
         &Naddr::new(topology.clone(), loser.initial_position.clone()).unwrap(),
+        10,
     )
     .expect("loser's own trivial address is always addressable");
-    let new_address =
-        addressing::host_address(&Naddr::new(topology, loser.final_position.clone()).unwrap())
-            .expect("loser's negotiated address is always addressable");
+    let new_address = addressing::host_address(
+        &Naddr::new(topology, loser.final_position.clone()).unwrap(),
+        10,
+    )
+    .expect("loser's negotiated address is always addressable");
 
     // The loser's negotiated position can coincidentally equal its own discarded trivial
     // position (both are independently derived — see `GenerationHandles::rehooked`'s own doc

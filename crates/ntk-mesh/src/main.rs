@@ -109,6 +109,10 @@ struct Args {
     /// identity and hostname ownership survive the switch).
     #[arg(long, default_value = "ed25519")]
     signing_scheme: String,
+    /// Top octet of the IPv4 space the daemons route in (default `10`, matching
+    /// upstream). Move it only if the host already uses `10.0.0.0/8` — preflight warns.
+    #[arg(long, default_value_t = 10)]
+    address_octet: u8,
     #[arg(long, default_value = "/tmp/ntk-mesh")]
     state_dir: PathBuf,
 
@@ -468,7 +472,7 @@ fn write_config(spec: &NodeSpec, args: &Args) -> Result<()> {
         None => String::new(),
     };
     let text = format!(
-        "gsizes = [{}]\nnics = [\"{}\"]\nport = {}\ninitial_position = [{}]\nandna_key_path = \"{}\"\nnode_key_path = \"{}\"\nsigning_scheme = \"{}\"{network_id_toml}\n\n[neighborhood_timing]\nradar_interval_ms = {}\narc_monitor_min_ms = {}\narc_monitor_max_ms = {}\n",
+        "gsizes = [{}]\nnics = [\"{}\"]\nport = {}\ninitial_position = [{}]\nandna_key_path = \"{}\"\nnode_key_path = \"{}\"\nsigning_scheme = \"{}\"\naddress_octet = {}{network_id_toml}\n\n[neighborhood_timing]\nradar_interval_ms = {}\narc_monitor_min_ms = {}\narc_monitor_max_ms = {}\n",
         args.gsizes,
         spec.dev,
         spec.port,
@@ -476,6 +480,7 @@ fn write_config(spec: &NodeSpec, args: &Args) -> Result<()> {
         spec.andna_key_path.display(),
         spec.node_key_path.display(),
         scheme_toml,
+        args.address_octet,
         args.radar_interval_ms,
         arc_min,
         arc_max,

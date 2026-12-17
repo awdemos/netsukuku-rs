@@ -17,12 +17,18 @@ released in lockstep, so they always share a version even when only some of them
   identity everywhere (`SequenceGuard`, record ownership, renewal continuity), so stripping
   the PQ half degrades *assurance*, never ownership, and older peers ignore the unknown
   fields — hybrid signers and classical peers interoperate during a rolling upgrade. New
-  `signing_scheme` config knob (`ed25519` default — byte-identical wire output — or
+  `signing_scheme` config setting (`ed25519` default — byte-identical wire output — or
   `hybrid-ml-dsa-65`) plus `ntk-mesh --signing-scheme`; key files are format-driven on
   load, and an existing 32-byte legacy file upgrades in place under the hybrid scheme with
   the ed25519 seed preserved. Hybrid e2e coverage:
   `hybrid_signed_registration_resolves_from_a_different_real_daemon` (privileged tier).
   Upstream (Vala) has no post-quantum support; recorded deviation.
+- `address_octet` config setting (and `ntk-mesh --address-octet`): the IPv4 space this
+  daemon routes in is no longer hard-pinned to upstream's `10.0.0.0/8` — the 24-bit
+  topology encoding below the top octet is unchanged, so capacity is identical. Startup
+  preflight's overlap warning now tracks the configured octet instead of a hardcoded 10.
+  Upstream parity note: Vala hardcodes `10` (`ipv4_compute.vala`); this is a deliberate,
+  default-identical deviation.
 
 ### Fixed
 

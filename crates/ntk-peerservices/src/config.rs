@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-/// Tuning knobs for routing timeouts, gossip pacing, and the RFC 0014 redundancy rule. Every
+/// Tuning settings for routing timeouts, gossip pacing, and the RFC 0014 redundancy rule. Every
 /// field has a documented upstream source; construct via [`Config::default`] for upstream's own
 /// values, or override individual fields for tests/deployments that need different pacing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

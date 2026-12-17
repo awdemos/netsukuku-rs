@@ -1172,7 +1172,7 @@ async fn radio_arc_trial_body(
     .with_context(|| format!("{label}: compose real node"))?;
 
     let expected_destination =
-        addressing::gnode_destination(&naddr(my_idx), HCoord::new(0, peer_idx))
+        addressing::gnode_destination(&naddr(my_idx), HCoord::new(0, peer_idx), 10)
             .with_context(|| format!("{label}: expected destination"))?;
 
     let deadline = tokio::time::Instant::now() + IBSS_MERGE_TIMEOUT;
@@ -1651,12 +1651,16 @@ async fn real_hwsim_two_virgin_daemons_negotiate_over_the_air() {
     // Netsukuku-space (`10.0.0.0/8`) address catches a genuine leak without false-flagging that
     // coincidence.
     let topology = negotiation_topology();
-    let old_address =
-        addressing::host_address(&Naddr::new(topology.clone(), loser_initial.clone()).unwrap())
-            .expect("loser's own trivial address is always addressable");
-    let new_address =
-        addressing::host_address(&Naddr::new(topology, loser.naddr_positions.clone()).unwrap())
-            .expect("loser's negotiated address is always addressable");
+    let old_address = addressing::host_address(
+        &Naddr::new(topology.clone(), loser_initial.clone()).unwrap(),
+        10,
+    )
+    .expect("loser's own trivial address is always addressable");
+    let new_address = addressing::host_address(
+        &Naddr::new(topology, loser.naddr_positions.clone()).unwrap(),
+        10,
+    )
+    .expect("loser's negotiated address is always addressable");
     let netsukuku_addresses: Vec<_> = loser
         .addresses
         .iter()

@@ -66,7 +66,7 @@ fn describe_bind_failure(
     }
 }
 
-/// Per-identity cap on exported arcs. No config knob exists for this in the batch contract's
+/// Per-identity cap on exported arcs. No config setting exists for this in the batch contract's
 /// `NtkdConfig` (gsizes/nics/port only); a generous fixed default is used instead of inventing
 /// an unrequested config surface.
 const MAX_ARCS: usize = 64;
@@ -87,7 +87,7 @@ pub async fn start(
 
     let netlink = RealNetlink::new()?;
     crate::kernel::preflight::check_nics(&netlink, nics).await?;
-    crate::kernel::preflight::warn_address_space_conflicts(&netlink).await;
+    crate::kernel::preflight::warn_address_space_conflicts(&netlink, config.address_octet()).await;
 
     let mut broadcasters = HashMap::new();
     for nic in nics {
@@ -165,7 +165,7 @@ pub async fn start(
     let routing_kernel = Arc::new(RealNetlink::new()?);
     // A config `network_id` only means something alongside a pinned position: a shared network
     // needs one known address per member. `run` rejects both `initial_position` and `preformed`,
-    // so the two config fields collapse into exactly one of the two knobs here.
+    // so the two config fields collapse into exactly one of the two settings here.
     let (initial_position, preformed) = match (config.initial_position(), config.network_id()) {
         (Some(position), Some(network_id)) => (
             None,

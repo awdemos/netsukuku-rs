@@ -300,6 +300,7 @@ async fn chain_of_four_converges_to_exact_multi_hop_routes() {
                 destination: addressing::gnode_destination(
                     &Naddr::new(topo.clone(), vec![i]).unwrap(),
                     HCoord::new(0, j),
+                    10,
                 )
                 .unwrap(),
                 table: report.route_table,
@@ -307,7 +308,7 @@ async fn chain_of_four_converges_to_exact_multi_hop_routes() {
                     via,
                     dev: Interface::Index(*report.dev_index.get(dev).unwrap()),
                     src: Some(
-                        addressing::host_address(&Naddr::new(topo.clone(), vec![i]).unwrap())
+                        addressing::host_address(&Naddr::new(topo.clone(), vec![i]).unwrap(), 10)
                             .unwrap()
                             .address(),
                     ),
@@ -504,7 +505,7 @@ async fn level1_destination_installs_correct_cidr_route() {
     // (e.g. p1's 2-hop route to p0 via p2) is *also* admitted alongside the direct one-hop path
     // is `mch_ratio`'s call, not something this test pins — only the distinctness invariant is.
     let assert_valid_nexthops = |report: &NodeReport, idx: u32, hc: HCoord, neighbours: &[u32]| {
-        let expected_dest = addressing::gnode_destination(&naddr(idx), hc).unwrap();
+        let expected_dest = addressing::gnode_destination(&naddr(idx), hc, 10).unwrap();
         let route = report
             .routes
             .iter()
@@ -540,7 +541,7 @@ async fn level1_destination_installs_correct_cidr_route() {
     // exactly the topology's two disjoint one-hop neighbours, no duplicates.
     assert_eq!(reports[0].routes.len(), 1, "{:#?}", reports[0].routes);
     let route = &reports[0].routes[0];
-    let expected_dest = addressing::gnode_destination(&naddr(0), HCoord::new(1, 1)).unwrap();
+    let expected_dest = addressing::gnode_destination(&naddr(0), HCoord::new(1, 1), 10).unwrap();
     assert_eq!(route.destination, expected_dest);
     assert_eq!(route.table, reports[0].route_table);
     let RouteTarget::Multipath(nexthops) = &route.target else {
@@ -1157,12 +1158,12 @@ async fn partition_signals_split_only_after_the_documented_debounce() {
             .linklocal(a_dev)
             .unwrap_or_else(|| panic!("a has no linklocal address on {a_dev}"));
         let expected = RouteSpec {
-            destination: addressing::gnode_destination(&naddr, HCoord::new(1, 0)).unwrap(),
+            destination: addressing::gnode_destination(&naddr, HCoord::new(1, 0), 10).unwrap(),
             table: report.route_table,
             target: RouteTarget::Gateway {
                 via,
                 dev: Interface::Index(*report.dev_index.get("eth0").unwrap()),
-                src: Some(addressing::host_address(&naddr).unwrap().address()),
+                src: Some(addressing::host_address(&naddr, 10).unwrap().address()),
             },
         };
         assert_eq!(
@@ -1219,7 +1220,7 @@ struct MergeReport {
     post_network_id: i64,
 }
 
-/// Per-scenario knobs [`merge_worker_body`] needs beyond identity/barriers — bundled so the
+/// Per-scenario settings [`merge_worker_body`] needs beyond identity/barriers — bundled so the
 /// function stays under clippy's argument-count lint instead of growing a ninth positional
 /// parameter for [`two_level_gnode_migrates_as_a_unit_into_merged_network`].
 #[derive(Clone, Copy)]

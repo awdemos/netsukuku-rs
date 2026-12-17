@@ -66,7 +66,7 @@ fn snapshot_with(entries: Vec<RouteEntry>) -> RouteSnapshot {
 }
 
 fn my_ip() -> Ipv4Addr {
-    kernel::addressing::host_address(&naddr([1, 0, 1, 0]))
+    kernel::addressing::host_address(&naddr([1, 0, 1, 0]), 10)
         .unwrap()
         .address()
 }
@@ -74,7 +74,7 @@ fn my_ip() -> Ipv4Addr {
 #[tokio::test]
 async fn reapplying_identical_snapshot_issues_zero_operations() {
     let kernel = fake();
-    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY);
+    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY, 10);
     installer.set_arc_endpoint(
         ArcId::from(1),
         Ipv4Addr::new(192, 0, 2, 1),
@@ -99,7 +99,7 @@ async fn reapplying_identical_snapshot_issues_zero_operations() {
 #[tokio::test]
 async fn gateway_change_issues_exactly_one_change_route() {
     let kernel = fake();
-    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY);
+    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY, 10);
     installer.set_arc_endpoint(
         ArcId::from(1),
         Ipv4Addr::new(192, 0, 2, 1),
@@ -133,7 +133,7 @@ async fn gateway_change_issues_exactly_one_change_route() {
 #[tokio::test]
 async fn destination_appearing_and_vanishing_issues_add_then_remove() {
     let kernel = fake();
-    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY);
+    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY, 10);
     installer.set_arc_endpoint(
         ArcId::from(1),
         Ipv4Addr::new(192, 0, 2, 1),
@@ -158,7 +158,7 @@ async fn destination_appearing_and_vanishing_issues_add_then_remove() {
     assert_eq!(delta.removed, 1);
     let ops = installer.kernel_ref().operations();
     assert_eq!(ops.len(), 1);
-    let expected_dest = kernel::addressing::gnode_destination(&naddr([1, 0, 1, 0]), dest)
+    let expected_dest = kernel::addressing::gnode_destination(&naddr([1, 0, 1, 0]), dest, 10)
         .unwrap()
         .address();
     assert!(
@@ -169,7 +169,7 @@ async fn destination_appearing_and_vanishing_issues_add_then_remove() {
 #[tokio::test]
 async fn multipath_destination_gets_best_first_weighted_nexthops() {
     let kernel = fake();
-    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY);
+    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY, 10);
     installer.set_arc_endpoint(
         ArcId::from(1),
         Ipv4Addr::new(192, 0, 2, 1),
@@ -214,7 +214,7 @@ async fn multipath_destination_gets_best_first_weighted_nexthops() {
 #[tokio::test]
 async fn unknown_arc_endpoint_is_unreachable_until_recorded() {
     let kernel = fake();
-    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY);
+    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY, 10);
 
     let dest = HCoord::new(1, 1);
     let snapshot = snapshot_with(vec![RouteEntry {
@@ -246,7 +246,7 @@ async fn unknown_arc_endpoint_is_unreachable_until_recorded() {
 #[tokio::test]
 async fn clearing_arc_endpoint_makes_its_destinations_unreachable_again() {
     let kernel = fake();
-    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY);
+    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY, 10);
 
     let dest = HCoord::new(1, 1);
     let snapshot = snapshot_with(vec![RouteEntry {
@@ -277,7 +277,7 @@ async fn clearing_arc_endpoint_makes_its_destinations_unreachable_again() {
 #[tokio::test]
 async fn install_identity_then_teardown_is_the_exact_inverse() {
     let kernel = fake();
-    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY);
+    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY, 10);
 
     installer.install_identity().await.unwrap();
     installer.teardown().await.unwrap();
@@ -310,7 +310,7 @@ async fn install_identity_then_teardown_is_the_exact_inverse() {
 async fn mid_batch_failure_recovers_on_the_next_apply_without_replaying_the_succeeded_destination()
 {
     let kernel = fake();
-    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY);
+    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY, 10);
     installer.set_arc_endpoint(
         ArcId::from(1),
         Ipv4Addr::new(192, 0, 2, 1),
@@ -332,7 +332,8 @@ async fn mid_batch_failure_recovers_on_the_next_apply_without_replaying_the_succ
         },
     ]);
 
-    let dest_b_net = kernel::addressing::gnode_destination(&naddr([1, 0, 1, 0]), dest_b).unwrap();
+    let dest_b_net =
+        kernel::addressing::gnode_destination(&naddr([1, 0, 1, 0]), dest_b, 10).unwrap();
     // A generic failure, not AlreadyExists: an EEXIST on add now self-heals
     // (the installer replaces the leftover), so this test needs an error that
     // still fails the batch.
@@ -344,7 +345,8 @@ async fn mid_batch_failure_recovers_on_the_next_apply_without_replaying_the_succ
     // First apply(): dest_a's add_route lands, dest_b's fails and aborts the batch.
     installer.apply(&snapshot).await.unwrap_err();
     let ops = installer.kernel_ref().operations();
-    let dest_a_net = kernel::addressing::gnode_destination(&naddr([1, 0, 1, 0]), dest_a).unwrap();
+    let dest_a_net =
+        kernel::addressing::gnode_destination(&naddr([1, 0, 1, 0]), dest_a, 10).unwrap();
     assert!(
         matches!(ops.as_slice(), [Operation::AddRoute(spec)] if spec.destination == dest_a_net),
         "expected exactly dest_a's AddRoute to have landed, got {ops:?}"
@@ -373,7 +375,7 @@ async fn mid_batch_failure_recovers_on_the_next_apply_without_replaying_the_succ
 #[tokio::test]
 async fn destination_that_fails_to_apply_then_vanishes_leaks_no_kernel_route() {
     let kernel = fake();
-    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY);
+    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY, 10);
     installer.set_arc_endpoint(
         ArcId::from(1),
         Ipv4Addr::new(192, 0, 2, 1),
@@ -385,7 +387,7 @@ async fn destination_that_fails_to_apply_then_vanishes_leaks_no_kernel_route() {
         destination: dest,
         paths: vec![path(1, Cost::Finite(10))],
     }]);
-    let dest_net = kernel::addressing::gnode_destination(&naddr([1, 0, 1, 0]), dest).unwrap();
+    let dest_net = kernel::addressing::gnode_destination(&naddr([1, 0, 1, 0]), dest, 10).unwrap();
     installer.kernel_ref().arm_route_failure(
         dest_net,
         ntk_netlink::NetlinkError::InvalidArgument("simulated failure".into()),
@@ -417,7 +419,7 @@ async fn destination_that_fails_to_apply_then_vanishes_leaks_no_kernel_route() {
 #[tokio::test]
 async fn a_leftover_kernel_route_is_replaced_instead_of_failing_forever() {
     let kernel = fake();
-    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY);
+    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY, 10);
     installer.set_arc_endpoint(
         ArcId::from(1),
         Ipv4Addr::new(192, 0, 2, 1),
@@ -429,7 +431,7 @@ async fn a_leftover_kernel_route_is_replaced_instead_of_failing_forever() {
         destination: dest,
         paths: vec![path(1, Cost::Finite(10))],
     }]);
-    let dest_net = kernel::addressing::gnode_destination(&naddr([1, 0, 1, 0]), dest).unwrap();
+    let dest_net = kernel::addressing::gnode_destination(&naddr([1, 0, 1, 0]), dest, 10).unwrap();
     installer.kernel_ref().arm_route_failure(
         dest_net,
         ntk_netlink::NetlinkError::AlreadyExists("leftover from a previous run".into()),

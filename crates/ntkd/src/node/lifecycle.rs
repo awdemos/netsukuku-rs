@@ -458,7 +458,7 @@ pub struct NodeInputs<K> {
     /// what happens when it then discovers a bigger network. A multi-node test harness composing
     /// several [`run`] calls against one shared [`ntk_netlink::FakeNetlink`]/topology instead
     /// gives each node a distinct, authoritative `Some(pos)` that is never renegotiated — this
-    /// is a *freeze* knob, unconditionally clearing `negotiated`. Mutually exclusive with
+    /// is a *freeze* setting, unconditionally clearing `negotiated`. Mutually exclusive with
     /// [`NodeInputs::preformed`] (a position that stays negotiable); [`run`] rejects both being
     /// `Some`.
     pub initial_position: Option<Vec<u32>>,
@@ -571,6 +571,9 @@ pub struct RunningNode<K> {
     pub hooking: ntk_hooking::HookingHandle,
     pub registry: Arc<LinkRegistry>,
     pub route_table: u32,
+    /// See [`NtkdConfig::address_octet`] — kept on the running node so
+    /// status reporting can render addresses in the configured space.
+    pub address_octet: u8,
     pub route_installer: Arc<tokio::sync::Mutex<RouteInstaller<KernelHandle<K>>>>,
     /// Shared with the caller (`NodeInputs::routing_kernel`) — reused for
     /// [`ntk_netlink::cleanup`] at shutdown.
@@ -678,6 +681,7 @@ async fn bootstrap_generation<K>(
     kernel: KernelHandle<K>,
     table: u32,
     rule_priority: u32,
+    top_octet: u8,
     tasks: &mut JoinSet<()>,
     cancel: CancellationToken,
     // This node's RPC-identity signing key and `require_auth` flag — threaded straight through
@@ -770,7 +774,7 @@ where
     )
     .await;
 
-    let mut installer = RouteInstaller::new(kernel, route_naddr, table, rule_priority);
+    let mut installer = RouteInstaller::new(kernel, route_naddr, table, rule_priority, top_octet);
     installer.install_identity().await?;
 
     let arc_resolver = Arc::new(QspnArcResolverAdapter {
@@ -932,6 +936,7 @@ where
         kernel,
         table_allocator.main_table(),
         table_allocator.main_rule_priority(),
+        config.address_octet(),
         &mut generation_tasks,
         generation_cancel.clone(),
         signing_key.clone(),
@@ -969,6 +974,7 @@ where
     tasks.spawn(run_steady_state(
         SteadyStateCtx {
             config_port: config.port(),
+            address_octet: config.address_octet(),
             topology,
             my_id,
             qspn: generation.qspn.clone(),
@@ -1009,6 +1015,7 @@ where
             hooking: generation.hooking,
             registry,
             route_table: table,
+            address_octet: config.address_octet(),
             route_installer,
             kernel: routing_kernel,
             net: net_for_running,
@@ -1041,6 +1048,7 @@ fn random_migration_id() -> MigrationId {
 
 struct SteadyStateCtx<K> {
     config_port: u16,
+    address_octet: u8,
     topology: Topology,
     my_id: ntk_neighborhood::NodeId,
     qspn: ntk_qspn::QspnHandle,
@@ -1680,6 +1688,7 @@ where
         KernelHandle(ctx.kernel.clone()),
         ctx.table_allocator.main_table(),
         ctx.table_allocator.main_rule_priority(),
+        ctx.address_octet,
         &mut new_tasks,
         new_generation_cancel.clone(),
         ctx.signing_key.clone(),
@@ -1726,6 +1735,7 @@ where
                 KernelHandle(ctx.kernel.clone()),
                 ctx.table_allocator.main_table(),
                 ctx.table_allocator.main_rule_priority(),
+                ctx.address_octet,
                 &mut recovery_tasks,
                 recovery_cancel.clone(),
                 ctx.signing_key.clone(),

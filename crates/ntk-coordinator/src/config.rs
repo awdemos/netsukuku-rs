@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-/// Tuning knobs for the fixed-keys database's booking/cache TTLs, the propagation anti-replay
+/// Tuning settings for the fixed-keys database's booking/cache TTLs, the propagation anti-replay
 /// window, and DHT round-trip timeouts. Construct via [`Config::default`] for upstream's own
 /// values, or override individual fields for tests/deployments that need different pacing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

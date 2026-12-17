@@ -16,7 +16,7 @@
 //! - [`ntk_proto::hybrid::HYBRID_SEED_LEN`] bytes starting with
 //!   [`ntk_proto::hybrid::HYBRID_SEED_MAGIC`] — hybrid: ed25519 seed ‖ ML-DSA-65 seed.
 //!
-//! The format is self-describing, so *loading* never needs a scheme knob;
+//! The format is self-describing, so *loading* never needs a scheme setting;
 //! [`SigningScheme`] (a [`crate::kernel::config::NtkdConfig`] field) governs
 //! only what a *missing* file generates and whether an existing 32-byte file
 //! is upgraded in place. Upgrading preserves the ed25519 seed, so hostname
@@ -67,7 +67,7 @@ pub enum KeyError {
 /// are wider than `0600`.
 ///
 /// Format-driven: a 71-byte hybrid file loads hybrid regardless of any
-/// config — the scheme knob ([`load_or_generate_with`]) only decides what
+/// config — the scheme setting ([`load_or_generate_with`]) only decides what
 /// gets *generated* or *upgraded*, never what an existing file is allowed
 /// to be.
 ///

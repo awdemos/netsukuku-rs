@@ -91,7 +91,7 @@ lto = "thin"
 # left alone so `cargo install` and Arch's own `options=(!lto)` build behave conventionally.
 #
 # Measured on x86_64, `ntkd`, stripped: release baseline 10.44 MiB -> 3.90 MiB here, a 63% cut.
-# Each knob earned its place; `opt-level = "s"` was tried and is *worse* than `"z"` (4.29 MiB).
+# Each setting earned its place; `opt-level = "s"` was tried and is *worse* than `"z"` (4.29 MiB).
 #
 # `panic = "abort"` is the one behavioural change: a panic kills the daemon instead of silently
 # killing one tokio task. That is the better failure mode here — this codebase treats a panic as

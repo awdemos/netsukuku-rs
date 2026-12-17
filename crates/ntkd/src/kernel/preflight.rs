@@ -74,9 +74,9 @@ pub async fn check_nics<K: TopologyQuery>(kernel: &K, nics: &[String]) -> Result
 ///
 /// A function rather than a `const`: `Ipv4Net::new` validates its prefix at runtime and so is
 /// not a `const fn`.
-fn netsukuku_address_space() -> ntk_netlink::Ipv4Net {
-    ntk_netlink::Ipv4Net::new(std::net::Ipv4Addr::new(10, 0, 0, 0), 8)
-        .expect("10.0.0.0/8 is a valid network")
+fn netsukuku_address_space(top_octet: u8) -> ntk_netlink::Ipv4Net {
+    ntk_netlink::Ipv4Net::new(std::net::Ipv4Addr::new(top_octet, 0, 0, 0), 8)
+        .expect("a /8 is a valid network")
 }
 
 /// Warns if this host already carries addresses inside `10.0.0.0/8`, which is the whole space
@@ -96,16 +96,16 @@ fn netsukuku_address_space() -> ntk_netlink::Ipv4Net {
 /// added — rather than later.
 ///
 /// No upstream analogue: upstream never checks, and would collide silently.
-pub async fn warn_address_space_conflicts<K: ntk_netlink::AddressTable>(kernel: &K) {
+pub async fn warn_address_space_conflicts<K: ntk_netlink::AddressTable>(kernel: &K, top_octet: u8) {
     let addresses = match kernel.list_addresses(None).await {
         Ok(addresses) => addresses,
         Err(err) => {
             // Not fatal: this is advisory, so a failed probe must not stop startup.
-            tracing::debug!(%err, "preflight: could not list host addresses to check for 10.0.0.0/8 overlap");
+            tracing::debug!(%err, top_octet, "preflight: could not list host addresses to check for the configured /8 overlap");
             return;
         }
     };
-    let space = netsukuku_address_space();
+    let space = netsukuku_address_space(top_octet);
     let conflicting: Vec<String> = addresses
         .iter()
         .filter(|entry| space.contains(entry.network.address()))
@@ -114,7 +114,8 @@ pub async fn warn_address_space_conflicts<K: ntk_netlink::AddressTable>(kernel: 
     if !conflicting.is_empty() {
         tracing::warn!(
             conflicts = %conflicting.join(", "),
-            "preflight: this host already uses addresses inside 10.0.0.0/8, the range Netsukuku \
+            top_octet,
+            "preflight: this host already uses addresses inside the configured /8 (top octet {top_octet}), the range Netsukuku \
              routes in — ntkd will install g-node routes that may collide with them (common \
              causes: Docker, WireGuard, Tailscale, corporate VPNs). Starting anyway; verify the \
              ranges do not overlap"
@@ -273,7 +274,7 @@ mod tests {
     fn the_netsukuku_address_space_covers_ten_slash_eight_and_nothing_outside_it() {
         // Pins the constant itself: the warning below is only meaningful if this range is
         // actually what `crate::kernel::addressing` packs into.
-        let space = netsukuku_address_space();
+        let space = netsukuku_address_space(10);
         assert!(space.contains(std::net::Ipv4Addr::new(10, 0, 0, 1)));
         assert!(space.contains(std::net::Ipv4Addr::new(10, 255, 255, 254)));
         assert!(!space.contains(std::net::Ipv4Addr::new(192, 168, 1, 1)));
@@ -297,7 +298,7 @@ mod tests {
             .expect("add a non-conflicting address");
         // Advisory and infallible by contract: it must return normally either way. The value is
         // that it does not panic or error on a clean host, so startup is never blocked by it.
-        warn_address_space_conflicts(&kernel).await;
+        warn_address_space_conflicts(&kernel, 10).await;
     }
 
     #[tokio::test]
@@ -317,7 +318,7 @@ mod tests {
             .expect("add a conflicting address");
         // The whole point of warn-not-fail: an overlap must NOT stop the daemon, because a
         // 10/8 address on an idle interface is not a reason to refuse to route.
-        warn_address_space_conflicts(&kernel).await;
+        warn_address_space_conflicts(&kernel, 10).await;
     }
 
     #[tokio::test]

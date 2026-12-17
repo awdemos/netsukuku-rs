@@ -369,7 +369,7 @@ async fn namespace_body(spec: &mut NamespaceSpec) -> anyhow::Result<NodeReport> 
         .peer_idxs
         .iter()
         .map(|&peer_idx| {
-            addressing::gnode_destination(&naddr(spec.my_idx), HCoord::new(0, peer_idx))
+            addressing::gnode_destination(&naddr(spec.my_idx), HCoord::new(0, peer_idx), 10)
                 .with_context(|| {
                     format!("{}: expected destination for peer {peer_idx}", spec.label)
                 })

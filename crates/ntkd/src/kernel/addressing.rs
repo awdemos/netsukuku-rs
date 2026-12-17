@@ -17,7 +17,8 @@
 //! question 5), so their address kinds are correspondingly absent here, not stubbed.
 //!
 //! # Bit layout
-//! `10.i2.i1.i0` — the fixed `10` octet, then a 24-bit accumulator built one level at a time,
+//! `N.i2.i1.i0` — the top octet (default `10`, upstream's fixed value; see
+//! [`crate::kernel::config::NtkdConfig::address_octet`]), then a 24-bit accumulator built one level at a time,
 //! outermost level first: `acc = (acc << bits(level)) | pos(level)`, seeded with the 2-bit kind
 //! tag before the first shift so it ends up above every position bit
 //! (`ipv4_compute.vala:33-38`). `bits(gsize) = ceil(log2(gsize))` generalizes upstream's `g_exp`
@@ -86,6 +87,7 @@ pub fn check_topology_fits(topology: &Topology) -> Result<(), AddressingError> {
 fn pack(
     topology: &Topology,
     kind: u32,
+    top_octet: u8,
     zero_below: usize,
     positions: impl Fn(usize) -> u32,
 ) -> Result<(Ipv4Addr, u8), AddressingError> {
@@ -121,7 +123,7 @@ fn pack(
             zeroed_bits += bits;
         }
     }
-    let address = Ipv4Addr::new(10, (acc >> 16) as u8, (acc >> 8) as u8, acc as u8);
+    let address = Ipv4Addr::new(top_octet, (acc >> 16) as u8, (acc >> 8) as u8, acc as u8);
     let prefix = u8::try_from(32 - zeroed_bits).expect("zeroed_bits <= 24 < 32");
     Ok((address, prefix))
 }
@@ -134,8 +136,8 @@ fn pack(
 /// [`AddressingError::PositionOutOfRange`] cannot actually occur here: every position `pack`
 /// reads comes from `naddr.pos`, and [`Naddr::new`] already rejects any position that is not
 /// strictly less than its level's g-node size at construction time.
-pub fn host_address(naddr: &Naddr) -> Result<Ipv4Net, AddressingError> {
-    let (address, _) = pack(naddr.topology(), KIND_GLOBAL, 0, |level| {
+pub fn host_address(naddr: &Naddr, top_octet: u8) -> Result<Ipv4Net, AddressingError> {
+    let (address, _) = pack(naddr.topology(), KIND_GLOBAL, top_octet, 0, |level| {
         naddr.pos(level).expect("level < topology.levels()")
     })?;
     Ok(Ipv4Net::host(address))
@@ -153,7 +155,11 @@ pub fn host_address(naddr: &Naddr) -> Result<Ipv4Net, AddressingError> {
 /// `hc.level`'s g-node size — unlike [`Naddr`], [`HCoord`] carries no such invariant of its own,
 /// so this is the only place that catches an out-of-range `hc.pos` before it would otherwise
 /// silently overflow into the adjacent level's packed bits.
-pub fn gnode_destination(my_naddr: &Naddr, hc: HCoord) -> Result<Ipv4Net, AddressingError> {
+pub fn gnode_destination(
+    my_naddr: &Naddr,
+    hc: HCoord,
+    top_octet: u8,
+) -> Result<Ipv4Net, AddressingError> {
     let levels = my_naddr.topology().levels();
     if hc.level >= levels {
         return Err(AddressingError::LevelOutOfRange {
@@ -161,13 +167,19 @@ pub fn gnode_destination(my_naddr: &Naddr, hc: HCoord) -> Result<Ipv4Net, Addres
             levels,
         });
     }
-    let (address, prefix) = pack(my_naddr.topology(), KIND_GLOBAL, hc.level, |level| {
-        if level == hc.level {
-            hc.pos
-        } else {
-            my_naddr.pos(level).expect("level < topology.levels()")
-        }
-    })?;
+    let (address, prefix) = pack(
+        my_naddr.topology(),
+        KIND_GLOBAL,
+        top_octet,
+        hc.level,
+        |level| {
+            if level == hc.level {
+                hc.pos
+            } else {
+                my_naddr.pos(level).expect("level < topology.levels()")
+            }
+        },
+    )?;
     Ok(Ipv4Net::new(address, prefix).expect("prefix computed in-range by pack()"))
 }
 
@@ -179,13 +191,31 @@ mod tests {
         Topology::new([4, 2, 2, 2]).unwrap() // g_exp = [2,1,1,1], matching upstream's default.
     }
 
+    /// A non-default top octet relocates the whole space and nothing else: the 24-bit
+    /// packing below it is byte-identical to the default-10 output (the setting only
+    /// replaces the fixed `10` upstream hard-codes, `ipv4_compute.vala`).
+    #[test]
+    fn a_custom_top_octet_relocates_the_space_and_nothing_else() {
+        let naddr = Naddr::new(topology(), [1, 0, 1, 0]).unwrap();
+        let relocated = host_address(&naddr, 100).unwrap();
+        let default = host_address(&naddr, 10).unwrap();
+        assert_eq!(relocated.address().octets()[0], 100);
+        assert_eq!(
+            relocated.address().octets()[1..],
+            default.address().octets()[1..],
+            "only the top octet may change"
+        );
+        let gnode = gnode_destination(&naddr, HCoord::new(1, 1), 100).unwrap();
+        assert_eq!(gnode.address().octets()[0], 100);
+    }
+
     #[test]
     fn host_address_matches_upstream_bit_packing() {
         // pos = [1,0,1,0] (level 0 innermost, gsize 4/2 bits; levels 1-3 gsize 2/1 bit each),
         // packed outermost level first (level 3 down to level 0):
         // acc = ((((0<<1|0)<<1|1)<<1|0)<<2|1) = ((0<<1|1)<<1|0)<<2|1 = (1<<1|0)<<2|1 = 2<<2|1 = 9.
         let naddr = Naddr::new(topology(), [1, 0, 1, 0]).unwrap();
-        let net = host_address(&naddr).unwrap();
+        let net = host_address(&naddr, 10).unwrap();
         assert_eq!(net.address(), Ipv4Addr::new(10, 0, 0, 9));
         assert_eq!(net.prefix_len(), 32);
         // Boundary-valid: gsize 4 means the max in-range level-0 position is 3 (0b11, exactly
@@ -193,7 +223,7 @@ mod tests {
         // test does not reject, or otherwise alter, a valid boundary value.
         // acc = ((((0<<1|0)<<1|1)<<1|0)<<2|3) = 2<<2|3 = 11.
         let boundary_naddr = Naddr::new(topology(), [3, 0, 1, 0]).unwrap();
-        let boundary_net = host_address(&boundary_naddr).unwrap();
+        let boundary_net = host_address(&boundary_naddr, 10).unwrap();
         assert_eq!(boundary_net.address(), Ipv4Addr::new(10, 0, 0, 11));
         assert_eq!(boundary_net.prefix_len(), 32);
     }
@@ -204,29 +234,29 @@ mod tests {
         // Destination g-node at level 1, pos 1 — a *sibling* of naddr's own level-1 gnode
         // (naddr.pos(1) == 0): keeps levels above 1 from naddr (level2=1, level3=0), fixes
         // level1=1, wildcards level0.
-        let net = gnode_destination(&naddr, HCoord::new(1, 1)).unwrap();
+        let net = gnode_destination(&naddr, HCoord::new(1, 1), 10).unwrap();
         assert_eq!(net.prefix_len(), 32 - 2); // level 0 alone is 2 bits wide.
         // Any address sharing levels 1-3 with this coordinate (any level-0 position) lives
         // inside the resulting gnode, regardless of its own level-0 position.
         let inside = Naddr::new(topology(), [3, 1, 1, 0]).unwrap();
-        assert!(net.contains(host_address(&inside).unwrap().address()));
+        assert!(net.contains(host_address(&inside, 10).unwrap().address()));
         // naddr itself belongs to the *other* level-1 sibling (pos 0), not this one.
-        assert!(!net.contains(host_address(&naddr).unwrap().address()));
+        assert!(!net.contains(host_address(&naddr, 10).unwrap().address()));
     }
 
     #[test]
     fn gnode_destination_same_level_as_self_is_own_gnode() {
         let naddr = Naddr::new(topology(), [1, 0, 1, 0]).unwrap();
-        let net = gnode_destination(&naddr, HCoord::new(0, naddr.pos(0).unwrap())).unwrap();
+        let net = gnode_destination(&naddr, HCoord::new(0, naddr.pos(0).unwrap()), 10).unwrap();
         assert_eq!(net.prefix_len(), 32);
-        assert_eq!(net.address(), host_address(&naddr).unwrap().address());
+        assert_eq!(net.address(), host_address(&naddr, 10).unwrap().address());
     }
 
     #[test]
     fn rejects_out_of_range_level() {
         let naddr = Naddr::new(topology(), [1, 0, 1, 0]).unwrap();
         assert!(matches!(
-            gnode_destination(&naddr, HCoord::new(4, 0)),
+            gnode_destination(&naddr, HCoord::new(4, 0), 10),
             Err(AddressingError::LevelOutOfRange {
                 level: 4,
                 levels: 4
@@ -239,12 +269,12 @@ mod tests {
         // 22 levels of gsize 2 = 22 bits + 2 kind bits = 24, fits exactly.
         let wide = Topology::new(std::iter::repeat_n(2u32, 22)).unwrap();
         let naddr = Naddr::new(wide, vec![0u32; 22]).unwrap();
-        assert!(host_address(&naddr).is_ok());
+        assert!(host_address(&naddr, 10).is_ok());
         // One more level tips it over.
         let too_wide = Topology::new(std::iter::repeat_n(2u32, 23)).unwrap();
         let naddr = Naddr::new(too_wide, vec![0u32; 23]).unwrap();
         assert!(matches!(
-            host_address(&naddr),
+            host_address(&naddr, 10),
             Err(AddressingError::TopologyTooWide { .. })
         ));
     }
@@ -269,7 +299,7 @@ mod tests {
             let level = level as usize;
             assert!(
                 matches!(
-                    gnode_destination(&naddr, HCoord::new(level, gsize)),
+                    gnode_destination(&naddr, HCoord::new(level, gsize), 10),
                     Err(AddressingError::PositionOutOfRange {
                         level: err_level,
                         pos,
@@ -291,7 +321,7 @@ mod tests {
         // failed (no `Err`) before the guard and passes now that it returns one.
         let naddr = Naddr::new(topology(), [1, 0, 1, 0]).unwrap();
         assert!(matches!(
-            gnode_destination(&naddr, HCoord::new(0, 7)),
+            gnode_destination(&naddr, HCoord::new(0, 7), 10),
             Err(AddressingError::PositionOutOfRange {
                 level: 0,
                 pos: 7,
