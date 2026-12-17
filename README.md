@@ -6,16 +6,50 @@
 
 --
 
+## What this is
+
+A mesh network with no centre, in one Rust daemon. Every node computes its own address from the
+network's shape, discovers its neighbours, builds its own routes (QSPN v2), and resolves names
+peer-to-peer over a DHT (ANDNA) — no registry, no root servers, no certificates to buy. It is an
+**L3 routing protocol, not a TUN overlay**: the daemon owns real kernel routing tables and policy
+rules through native netlink (`rtnetlink`), with no TUN device and no shelling out to
+`ip`/`iptables`/`sysctl` anywhere in the stack.
+
+What distinguishes this implementation from the reference designs:
+
+- **Post-quantum hybrid identity** — every signed message carries ed25519 ‖ ML-DSA-65 (FIPS 204)
+  signatures, opt-in per node, wire-additive so hybrid and classical peers interoperate during a
+  rolling upgrade.
+- **Noise IK transport encryption** — node-to-node RPC is moving onto
+  `Noise_IK_25519_ChaChaPoly_SHA256` (two messages, mutual authentication against the key each
+  node already announces), pinned byte-for-byte against the official Noise test vectors.
+  Enforcement is a per-node setting; off by default, so plaintext interop is never silently
+  broken.
+- **Pure-Rust crypto, `unsafe` denied workspace-wide** — no C or assembly crypto anywhere in the
+  dependency tree.
+- **Configurable address space** — the routed top octet is a setting, not a hardcoded `10`, with
+  startup warnings for collisions with what the host already routes.
+- **Single-owner actors, never locks over protocol state** — each protocol module is one task
+  owning its state, exchanging commands and immutable snapshots; a defect class the design names
+  and tests for, not just a convention.
+
+Status: 700 unit/property tests plus 25 privilege-gated real-kernel tests (rootless via user
+namespaces); a live four-node, two-host mesh runs this code with hybrid signing enabled.
+
+The protocol was designed by Andrea Lo Pumo (AlpT) and the Freaknet Medialab community; the
+normative spec for this port is Luca Dionisi's Vala respecification (Credits below). Upstream
+implementations are dormant — this repository is the actively developed continuation.
+GPL-3.0-or-later.
+
 A Rust reimplementation of [Netsukuku](https://github.com/Netsukuku/netsukuku)'s **current**
 protocol stack: QSPN v2 routing, Neighborhood discovery, Identities, Hooking (network-merge
 negotiation), Coordinator, the generic PeerServices DHT substrate, and ANDNA (distributed hostname
 service).
 
-> **Canonical home: [github.com/M0Rf30/netsukuku-rs](https://github.com/M0Rf30/netsukuku-rs)** —
-> issues, pull requests, CI, and the crates.io release all live there. A read-only mirror is
-> published at [codeberg.org/M0Rf30/netsukuku-rs](https://codeberg.org/M0Rf30/netsukuku-rs) for
-> anyone who prefers a libre forge; it is a Forgejo *pull* mirror, so it tracks GitHub
-> automatically and accepts no commits of its own.
+> **Canonical home: [github.com/awdemos/netsukuku-rs](https://github.com/awdemos/netsukuku-rs)** —
+> issues, pull requests, and CI live there. This is an independently developed continuation of the
+> original Rust port by M0Rf30; the upstream distribution channels mentioned below (crates.io
+> releases, Arch packages, container images) belong to that project, not this one.
 
 ## 1. The old wired
 
@@ -119,14 +153,14 @@ required anywhere.
 
 ### Privileged test tier
 
-570 tests pass in the `cargo test --workspace` run above. 24 more, across seven files, need real
+700 tests pass in the `cargo test --workspace` run above. 25 more, across seven files, need real
 kernel or root privileges and are `#[ignore]`d — not part of that run:
 
 | File | Ignored | Needs |
 |---|---|---|
 | `crates/ntk-neighborhood/src/rtt.rs` | 1 | `CAP_NET_RAW` or `ping_group_range` (ICMP socket) |
 | `crates/ntk-netlink/tests/real_netlink.rs` | 6 | `CAP_NET_ADMIN` |
-| `crates/ntkd/tests/andna_e2e.rs` | 1 | `CAP_NET_ADMIN` over its own network namespaces |
+| `crates/ntkd/tests/andna_e2e.rs` | 2 | `CAP_NET_ADMIN` over its own network namespaces |
 | `crates/ntkd/tests/mesh.rs` | 7 | `CAP_NET_ADMIN` over its own network namespaces — **3 of these currently fail; see §6 Maturity** |
 | `crates/ntkd/tests/multi_nic_relay.rs` | 1 | `CAP_NET_ADMIN` over its own network namespaces |
 | `crates/ntkd/tests/multi_node.rs` | 2 | `CAP_NET_ADMIN` over its own network namespaces |
@@ -194,16 +228,19 @@ port, `require_auth`) — read §6's security note before setting `require_auth 
   built as two `PeerService` instances registered on the generic `ntk-peerservices` hierarchical DHT
   (NTK_RFC 0014). Coordinator is built the same way. This is a direct port of the Vala-era
   generalization, not a Rust-specific choice.
-- **No transport crypto; authentication is opt-in at the application layer.** `ntk-rpc`'s
-  `TcpRpcClient`/`TcpServer` speak the wire protocol in the clear — there is no TLS/Noise layer
-  anywhere in the stack. What exists instead is ed25519 signing in `ntk-proto::auth`, over a
-  domain-separated, length-framed canonical encoding: ANDNA hostname ownership, per-arc peer
-  identity (pinned on first contact, as ANDNA pins a hostname's owner key), and a request's
-  origin assertion, verified once at the servant rather than at every relay because verification
-  costs ~26.8 µs against a 503 ns unauthenticated round trip. All of it is off by default
-  (`require_auth = false`), so the default build stays a faithful reference: the `Auth` field is
-  an optional protobuf field, which makes carrying it wire-compatible and only *enforcing* it a
-  break.
+- **Transport crypto lands incrementally; application-layer auth is the floor.** `ntk-rpc`'s
+  `TcpRpcClient`/`TcpServer` speak the wire protocol in the clear by default. What exists instead
+  is ed25519 (optionally ‖ ML-DSA-65) signing in `ntk-proto::auth`, over a domain-separated,
+  length-framed canonical encoding: ANDNA hostname ownership, per-arc peer identity (pinned on
+  first contact, as ANDNA pins a hostname's owner key), and a request's origin assertion, verified
+  once at the servant rather than at every relay because verification costs ~26.8 µs against a
+  503 ns unauthenticated round trip. All of it is off by default (`require_auth = false`), so the
+  default build stays a faithful reference: the `Auth` field is an optional protobuf field, which
+  makes carrying it wire-compatible and only *enforcing* it a break. On top of that, a
+  `Noise_IK_25519_ChaChaPoly_SHA256` transport-encryption core (identities, handshake, official
+  test-vector conformance) has landed in `ntk-rpc`; wiring it into the live RPC path behind a
+  per-node `require_encryption`-style setting is the next increment, default off, so plaintext
+  interoperability is never silently broken.
 - Anything that must be unique across the whole network — not just locally — derives from
   `ntk_neighborhood::NodeId`. Three separate bugs in this codebase came from treating a node-local
   value (an arc id, a link id) as if it were globally meaningful; `NodeId` is the one type that
@@ -327,7 +364,7 @@ routing permanently, and a missing bootstrap-phase gate letting a still-hooking 
 premature routing state into the network — were real gaps too, until this release: both are
 fixed in 0.1.3 (`CHANGELOG.md`), not carried in the list above.
 
-**Maturity.** 570 unit/property tests pass in the default `cargo test --workspace` run; 24 more
+**Maturity.** 700 unit/property tests pass in the default `cargo test --workspace` run; 25 more
 are `#[ignore]`d because they need real kernel/root privileges (§4 lists all seven files and
 their invocations). Two real `ntkd` daemons, each in its own network namespace joined by a real
 veth pair, do register and resolve an ANDNA hostname across that network —
