@@ -6,6 +6,19 @@ released in lockstep, so they always share a version even when only some of them
 
 ## [Unreleased]
 
+### Fixed
+
+- **Encrypted cross-host first-dials exhausted their retry budget** — the lazy-dial
+  per-attempt timeout (300 ms) was calibrated for plaintext TCP connects; with
+  `encryption = "noise-ik"` a dial is TCP connect plus a 1.5-RTT handshake, and over a
+  VXLAN overlay that routinely exceeds 300 ms (doubled by a single lost SYN), so every
+  encrypted cross-host first-dial timed out, tore its arc down, and cascaded into
+  asymmetric-removal loops while same-host dials (1-5 ms) never noticed — the mesh
+  looked half-alive with local arcs Established and cross-host arcs flapping. Raised to
+  1.5 s, still far inside the 5 s total budget. Found by the first encrypted rollout
+  (2026-12-17), not by tests: the in-process/loopback tiers have no sub-second RTT to
+  expose it.
+
 ### Added
 
 - **Noise transport encryption wired into the live RPC transport (increment 2,

@@ -949,8 +949,10 @@ where
     // against the same path, mirroring the signing key's reload contract.
     let noise_static = match (config.encryption(), config.node_key_path()) {
         (crate::kernel::config::EncryptionMode::NoiseIk, Some(key_path)) => Some(
-            crate::node::noise_key::load_or_generate(&crate::node::noise_key::seed_path_for(key_path))?
-                .public(),
+            crate::node::noise_key::load_or_generate(&crate::node::noise_key::seed_path_for(
+                key_path,
+            ))?
+            .public(),
         ),
         _ => None,
     };

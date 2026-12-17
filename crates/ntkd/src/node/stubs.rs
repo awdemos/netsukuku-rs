@@ -189,7 +189,15 @@ struct LazyLinkClient {
 /// a single hung attempt and defeat the retry entirely.
 const LAZY_LINK_DIAL_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 const LAZY_LINK_DIAL_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
-const LAZY_LINK_DIAL_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+// Per-attempt budget, NOT just the TCP connect: with `encryption = "noise-ik"` a
+// dial is TCP connect + a 1.5-RTT handshake before the first envelope, and over a
+// VXLAN overlay each RTT is ~30-55 ms, so a healthy cross-host dial routinely takes
+// 150-300 ms — and a single lost SYN doubles that. The 300 ms this used to be
+// (calibrated for plaintext connects) made every encrypted cross-host first-dial
+// exhaust its attempts and tear the arc down, while same-host dials (1-5 ms) never
+// noticed: the mesh looked half-alive. 1.5 s still sits far inside the 5 s total
+// budget above and keeps the ECONNREFUSED-vs-unreachable discrimination intact.
+const LAZY_LINK_DIAL_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 impl LazyLinkClient {
     async fn resolve(&self) -> Result<Arc<dyn RpcClient>, RpcError> {
