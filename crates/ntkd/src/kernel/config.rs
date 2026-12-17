@@ -21,14 +21,17 @@ use ntk_neighborhood::NeighborhoodTiming;
 /// files use. See [`crate::node::andna_key`] for the on-disk formats and
 /// [`ntk_proto::hybrid`] for the scheme itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum SigningScheme {
     /// ed25519 only — the historical scheme, and the default: a node that
     /// has not opted in produces byte-identical wire output to before the
     /// hybrid scheme existed.
     #[default]
+    #[serde(rename = "ed25519")]
     Ed25519,
-    /// ed25519 ‖ ML-DSA-65 hybrid (FIPS 204).
+    /// ed25519 ‖ ML-DSA-65 hybrid (FIPS 204). Renamed explicitly: serde's
+    /// kebab-case would fold the parameter number onto the scheme name
+    /// (`hybrid-ml-dsa65`), and the deployed spelling is `hybrid-ml-dsa-65`.
+    #[serde(rename = "hybrid-ml-dsa-65")]
     HybridMlDsa65,
 }
 
@@ -319,6 +322,24 @@ mod tests {
             config.andna_key_path(),
             Some(Path::new("/etc/ntkd/andna.key"))
         );
+    }
+
+    /// The deployed spelling is exactly what `ntk-mesh --signing-scheme` emits:
+    /// serde's kebab-case would fold `HybridMlDsa65` into `hybrid-ml-dsa65`,
+    /// so the variants carry explicit renames — this test pins that contract
+    /// (a deployment died on the mismatch once already).
+    #[test]
+    fn signing_scheme_parses_the_deployed_spelling() {
+        let text = r#"
+            gsizes = [4, 2, 2, 2]
+            nics = ["eth0"]
+            port = 269
+            signing_scheme = "hybrid-ml-dsa-65"
+        "#;
+        let config = NtkdConfig::from_str(text).expect("valid config parses");
+        assert_eq!(config.signing_scheme(), SigningScheme::HybridMlDsa65);
+        let default = NtkdConfig::from_str(VALID).expect("valid config parses");
+        assert_eq!(default.signing_scheme(), SigningScheme::Ed25519);
     }
 
     /// The vanilla-reference default: authentication is opt-in, so a config that never mentions
