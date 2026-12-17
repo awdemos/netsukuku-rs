@@ -34,8 +34,10 @@
 //! `p256`, and `pqcrypto-kyber`), only the RustCrypto providers for this pattern enabled —
 //! the same stance that chose `ml-dsa` (RustCrypto) over C bindings for the PQ work.
 
+use bytes::Buf;
 use snow::{Builder, HandshakeState, TransportState};
 use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The one Noise pattern this crate speaks. Pinned as a constant so a config or wire format
 /// can reference it by name and so a future pattern change is a visible, deliberate edit.
@@ -62,6 +64,9 @@ pub enum NoiseError {
     /// The system RNG failed. Never silently fall back to a weaker source.
     #[error("system RNG: {0}")]
     Rng(String),
+    /// Socket I/O failed or the peer closed mid-handshake/mid-frame.
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 /// A node's X25519 static identity: the 32-byte secret seed (persisted beside the node's
@@ -70,6 +75,7 @@ pub enum NoiseError {
 ///
 /// `Debug` is hand-written to redact the secret — same discipline as
 /// `ntk_proto::hybrid::HybridSigningKey`: a key file's contents must never reach a log.
+#[derive(Clone)]
 pub struct NoiseIdentity {
     secret: [u8; STATIC_KEY_LEN],
     public: [u8; STATIC_KEY_LEN],
@@ -215,6 +221,289 @@ pub fn verify_remote_static(
         _ => Err(NoiseError::Handshake(
             "remote static does not match the announced pin".to_string(),
         )),
+    }
+}
+
+/// Wire framing for handshake and transport messages: a 4-byte big-endian length
+/// prefix, then the body — the same shape zcd uses for envelopes
+/// (research/impl/vala/zcd/connection_protocol.vala:34-141), applied at the Noise
+/// layer so the envelope codec above it never learns encryption exists.
+const FRAME_LEN_BYTES: usize = 4;
+
+/// Bound on one framed message. Envelope frames are bounded by the codec layer's
+/// `max_frame_length`; this only has to clear handshake messages and one encoded
+/// envelope plus AEAD overhead, with room to spare.
+const MAX_FRAME: usize = 1 << 20;
+
+async fn write_frame<S: AsyncWrite + Unpin>(sink: &mut S, body: &[u8]) -> Result<(), NoiseError> {
+    let header = (body.len() as u32).to_be_bytes();
+    sink.write_all(&header).await?;
+    sink.write_all(body).await?;
+    Ok(())
+}
+
+async fn read_frame<S: AsyncRead + Unpin>(src: &mut S) -> Result<Vec<u8>, NoiseError> {
+    let mut header = [0u8; FRAME_LEN_BYTES];
+    src.read_exact(&mut header).await?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len > MAX_FRAME {
+        return Err(NoiseError::Handshake(format!(
+            "oversize frame: {len} bytes"
+        )));
+    }
+    let mut body = vec![0u8; len];
+    src.read_exact(&mut body).await?;
+    Ok(body)
+}
+
+/// Initiator side of a secured connection: IK handshake against the peer's
+/// announced static (the pin), then a [`NoiseStream`] in transport mode. The pin
+/// is verified before the stream is handed back — a failed authentication is an
+/// error, never a degraded connection.
+pub async fn secure_connect<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    identity: &NoiseIdentity,
+    pin: &[u8; STATIC_KEY_LEN],
+) -> Result<NoiseStream<S>, NoiseError> {
+    let mut init = handshake_initiator(identity, pin)?;
+    let mut buf = vec![0u8; MAX_FRAME];
+    let n = init
+        .write_message(&[], &mut buf)
+        .map_err(|err| NoiseError::Handshake(err.to_string()))?;
+    write_frame(&mut stream, &buf[..n]).await?;
+    let msg = read_frame(&mut stream).await?;
+    let mut payload = vec![0u8; MAX_FRAME];
+    init.read_message(&msg, &mut payload)
+        .map_err(|err| NoiseError::Handshake(err.to_string()))?;
+    verify_remote_static(&init, pin)?;
+    let transport = init
+        .into_transport_mode()
+        .map_err(|err| NoiseError::Handshake(err.to_string()))?;
+    Ok(NoiseStream::new(stream, transport, Some(*pin)))
+}
+
+/// Responder side of a secured connection: IK handshake, then a [`NoiseStream`].
+/// The peer's static is *learned* from message 1 (decryption proves possession);
+/// [`NoiseStream::remote_static`] exposes it so the server can cross-check it
+/// against the announcement the peer's first authenticated message asserts.
+pub async fn secure_accept<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    identity: &NoiseIdentity,
+) -> Result<NoiseStream<S>, NoiseError> {
+    let mut resp = handshake_responder(identity)?;
+    let msg = read_frame(&mut stream).await?;
+    let mut payload = vec![0u8; MAX_FRAME];
+    resp.read_message(&msg, &mut payload)
+        .map_err(|err| NoiseError::Handshake(err.to_string()))?;
+    let mut buf = vec![0u8; MAX_FRAME];
+    let n = resp
+        .write_message(&[], &mut buf)
+        .map_err(|err| NoiseError::Handshake(err.to_string()))?;
+    write_frame(&mut stream, &buf[..n]).await?;
+    let remote = resp
+        .get_remote_static()
+        .map(|k| {
+            k.try_into()
+                .map_err(|_| NoiseError::Handshake("remote static wrong length".into()))
+        })
+        .transpose()?;
+    let transport = resp
+        .into_transport_mode()
+        .map_err(|err| NoiseError::Handshake(err.to_string()))?;
+    Ok(NoiseStream::new(stream, transport, remote))
+}
+
+/// A transport-mode Noise connection presented as a plain byte stream: writes are
+/// AEAD-sealed (ChaChaPoly, sequence-numbered per direction) and reads are
+/// unsealed, so [`tokio_util::codec::Framed`] and the envelope codec above it are
+/// unchanged. Message boundaries do not align with envelope frames — the byte
+/// stream is what the codec reassembles — and a tampered, replayed, or reordered
+/// frame fails the read outright.
+pub struct NoiseStream<S> {
+    io: S,
+    transport: TransportState,
+    remote_static: Option<[u8; STATIC_KEY_LEN]>,
+    /// Raw bytes received but not yet a complete framed message.
+    raw: Vec<u8>,
+    /// Scratch buffer handed to the underlying reader.
+    raw_scratch: Vec<u8>,
+    /// Decrypted plaintext waiting for the reader.
+    plain: bytes::BytesMut,
+    /// Sealed ciphertext waiting for the writer.
+    out: Vec<u8>,
+    /// The peer closed; nothing more will ever be readable.
+    eof: bool,
+}
+
+impl<S> std::fmt::Debug for NoiseStream<S> {
+    /// Hand-written: never print key material or the raw socket buffers.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let remote = self.remote_static.as_ref().map(|_| "<key>");
+        f.debug_struct("NoiseStream")
+            .field("remote_static", &remote)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S> NoiseStream<S> {
+    fn new(io: S, transport: TransportState, remote_static: Option<[u8; STATIC_KEY_LEN]>) -> Self {
+        Self {
+            io,
+            transport,
+            remote_static,
+            raw: Vec::new(),
+            raw_scratch: vec![0u8; 16 * 1024],
+            plain: bytes::BytesMut::new(),
+            out: Vec::new(),
+            eof: false,
+        }
+    }
+
+    /// The peer's static key as learned by the handshake — `None` only if the
+    /// pattern carried no static (never, for IK). The server cross-checks this
+    /// against the announced key asserted in the peer's first authenticated
+    /// message; a mismatch means the transport and the assertion disagree.
+    #[must_use]
+    pub fn remote_static(&self) -> Option<[u8; STATIC_KEY_LEN]> {
+        self.remote_static
+    }
+
+    /// Pulls one complete framed message out of `raw`, decrypts it into `plain`.
+    fn pump(&mut self) -> Result<(), NoiseError> {
+        loop {
+            if self.raw.len() < FRAME_LEN_BYTES {
+                return Ok(());
+            }
+            let len =
+                u32::from_be_bytes([self.raw[0], self.raw[1], self.raw[2], self.raw[3]]) as usize;
+            if len > MAX_FRAME {
+                return Err(NoiseError::Transport(format!(
+                    "oversize frame: {len} bytes"
+                )));
+            }
+            if self.raw.len() < FRAME_LEN_BYTES + len {
+                return Ok(());
+            }
+            let body: Vec<u8> = self
+                .raw
+                .drain(FRAME_LEN_BYTES..FRAME_LEN_BYTES + len)
+                .collect();
+            self.raw.drain(..FRAME_LEN_BYTES);
+            let mut decrypted = vec![0u8; body.len().saturating_sub(16)];
+            let n = self
+                .transport
+                .read_message(&body, &mut decrypted)
+                .map_err(|err| NoiseError::Transport(err.to_string()))?;
+            self.plain.extend_from_slice(&decrypted[..n]);
+            if !self.plain.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for NoiseStream<S> {
+    /// tokio's read API: fill `buf` from decrypted plaintext, pulling whole
+    /// framed messages out of the socket as needed. EOF with an empty buffer
+    /// ends the stream; EOF mid-frame is an error, never a short read.
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        let this = self.get_mut();
+        loop {
+            if !this.plain.is_empty() {
+                let n = buf.remaining().min(this.plain.len());
+                buf.put_slice(&this.plain[..n]);
+                this.plain.advance(n);
+                return std::task::Poll::Ready(Ok(()));
+            }
+            if this.eof && this.raw.is_empty() {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            let mut scratch = tokio::io::ReadBuf::new(&mut this.raw_scratch);
+            match std::pin::Pin::new(&mut this.io).poll_read(cx, &mut scratch) {
+                std::task::Poll::Ready(Ok(())) if scratch.filled().is_empty() => {
+                    this.eof = true;
+                    if this.raw.is_empty() {
+                        return std::task::Poll::Ready(Ok(()));
+                    }
+                    // Peer closed mid-frame: whatever arrived cannot be completed.
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "connection closed mid Noise frame",
+                    )));
+                }
+                std::task::Poll::Ready(Ok(())) => {
+                    this.raw.extend_from_slice(scratch.filled());
+                }
+                std::task::Poll::Ready(Err(err)) => {
+                    return std::task::Poll::Ready(Err(err));
+                }
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+            if let Err(err) = this.pump() {
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    err.to_string(),
+                )));
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for NoiseStream<S> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<Result<usize, std::io::Error>> {
+        let this = self.get_mut();
+        let mut sealed = vec![0u8; buf.len() + 32];
+        match this.transport.write_message(buf, &mut sealed) {
+            Ok(n) => {
+                sealed.truncate(n);
+                this.out.extend_from_slice(&(n as u32).to_be_bytes());
+                this.out.extend_from_slice(&sealed);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            Err(err) => std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                NoiseError::Transport(err.to_string()).to_string(),
+            ))),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        let this = self.get_mut();
+        while !this.out.is_empty() {
+            let chunk = &this.out[..this.out.len().min(8192)];
+            match std::pin::Pin::new(&mut this.io).poll_write(cx, chunk) {
+                std::task::Poll::Ready(Ok(0)) => {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "connection closed mid write",
+                    )));
+                }
+                std::task::Poll::Ready(Ok(n)) => {
+                    this.out.drain(..n);
+                }
+                std::task::Poll::Ready(Err(err)) => return std::task::Poll::Ready(Err(err)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        std::pin::Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
     }
 }
 

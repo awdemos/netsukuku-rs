@@ -193,6 +193,9 @@ pub fn sign(signing_key: &HybridSigningKey, sequence: u64, method: &str, payload
         signature: ed_signature.to_bytes().to_vec(),
         pq_signer_key: Vec::new(),
         pq_signature: Vec::new(),
+        // Set by the transport-encryption layer when the node has an enabled
+        // Noise identity; not part of the signature (see `ntk.proto`).
+        noise_static: Vec::new(),
     };
     if let Some(ml) = signing_key.ml_dsa() {
         let pq_signature = ml.sign(&bytes);

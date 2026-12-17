@@ -21,12 +21,14 @@ use ntk_proto::v1::{
     Auth, CallerContext, Envelope, MethodCall, ProtocolVersion, Response, ResponsePayload,
     TypedValue,
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::Framed;
 
 use crate::codec::EnvelopeCodec;
 use crate::error::RpcError;
+use crate::noise::{NoiseIdentity, NoiseStream, STATIC_KEY_LEN, secure_connect};
 
 /// Async, object-safe seam for issuing RPC calls — implemented once for the
 /// real transport ([`TcpRpcClient`]) and once for an in-memory fake
@@ -144,24 +146,33 @@ impl TcpRpcClient {
         max_frame_length: usize,
         call_timeout: Duration,
     ) -> Result<Self, RpcError> {
-        let connect = async {
-            match device {
-                None => TcpStream::connect(addr).await,
-                Some(device) => {
-                    let socket = match addr {
-                        SocketAddr::V4(_) => TcpSocket::new_v4(),
-                        SocketAddr::V6(_) => TcpSocket::new_v6(),
-                    }?;
-                    socket.bind_device(Some(device.as_bytes()))?;
-                    socket.connect(addr).await
-                }
-            }
-        };
-        // The kernel's SYN retransmit timeout is minutes; bound the dial by the call budget.
-        let stream = tokio::time::timeout(call_timeout, connect)
+        let stream = dial(addr, device, call_timeout).await?;
+        Ok(Self::from_stream(stream, max_frame_length, call_timeout))
+    }
+
+    /// Like [`connect_via`], but completes a Noise IK handshake before the
+    /// connection is used: `identity` is this node's X25519 static, `pin` the
+    /// peer's announced one (from its signed `here_i_am`). A peer that cannot
+    /// prove the pinned key fails the handshake with [`RpcError::Noise`] —
+    /// never a silently plaintext fallback.
+    pub async fn connect_noise(
+        addr: SocketAddr,
+        device: Option<&str>,
+        max_frame_length: usize,
+        call_timeout: Duration,
+        identity: &NoiseIdentity,
+        pin: &[u8; STATIC_KEY_LEN],
+    ) -> Result<Self, RpcError> {
+        let stream = dial(addr, device, call_timeout).await?;
+        // The handshake is part of connecting: bound it by the same budget.
+        let secure = tokio::time::timeout(call_timeout, secure_connect(stream, identity, pin))
             .await
             .map_err(|_elapsed| RpcError::Timeout)??;
-        Ok(Self::from_stream(stream, max_frame_length, call_timeout))
+        Ok(Self::from_noise_stream(
+            secure,
+            max_frame_length,
+            call_timeout,
+        ))
     }
 
     /// Wraps an already-connected [`TcpStream`] — used by tests that set up
@@ -169,7 +180,30 @@ impl TcpRpcClient {
     /// to an ephemeral port).
     #[must_use]
     pub fn from_stream(stream: TcpStream, max_frame_length: usize, call_timeout: Duration) -> Self {
-        let framed = Framed::new(stream, EnvelopeCodec::new(max_frame_length));
+        Self::spawn_actor(
+            Framed::new(stream, EnvelopeCodec::new(max_frame_length)),
+            call_timeout,
+        )
+    }
+
+    /// Wraps an already handshaked [`NoiseStream`] — the encrypted counterpart
+    /// of [`from_stream`].
+    #[must_use]
+    pub fn from_noise_stream(
+        stream: NoiseStream<TcpStream>,
+        max_frame_length: usize,
+        call_timeout: Duration,
+    ) -> Self {
+        Self::spawn_actor(
+            Framed::new(stream, EnvelopeCodec::new(max_frame_length)),
+            call_timeout,
+        )
+    }
+
+    fn spawn_actor<S>(framed: Framed<S, EnvelopeCodec>, call_timeout: Duration) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let (sink, stream) = framed.split();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         tokio::spawn(run_actor(sink, stream, cmd_rx, call_timeout));
@@ -185,12 +219,40 @@ impl TcpRpcClient {
     }
 }
 
-async fn run_actor(
-    mut sink: SplitSink<Framed<TcpStream, EnvelopeCodec>, Envelope>,
-    mut stream: SplitStream<Framed<TcpStream, EnvelopeCodec>>,
+/// Opens the TCP connection, optionally bound to an egress device, bounded by
+/// the call budget (the kernel's SYN retransmit timeout is minutes).
+async fn dial(
+    addr: SocketAddr,
+    device: Option<&str>,
+    call_timeout: Duration,
+) -> Result<TcpStream, RpcError> {
+    let connect = async {
+        match device {
+            None => TcpStream::connect(addr).await,
+            Some(device) => {
+                let socket = match addr {
+                    SocketAddr::V4(_) => TcpSocket::new_v4(),
+                    SocketAddr::V6(_) => TcpSocket::new_v6(),
+                }?;
+                socket.bind_device(Some(device.as_bytes()))?;
+                socket.connect(addr).await
+            }
+        }
+    };
+    let stream = tokio::time::timeout(call_timeout, connect)
+        .await
+        .map_err(|_elapsed| RpcError::Timeout)?;
+    stream.map_err(RpcError::Io)
+}
+
+async fn run_actor<S>(
+    mut sink: SplitSink<Framed<S, EnvelopeCodec>, Envelope>,
+    mut stream: SplitStream<Framed<S, EnvelopeCodec>>,
     mut cmd_rx: mpsc::UnboundedReceiver<ClientCmd>,
     write_timeout: Duration,
-) {
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let mut pending: HashMap<u64, oneshot::Sender<Result<Response, RpcError>>> = HashMap::new();
     loop {
         tokio::select! {

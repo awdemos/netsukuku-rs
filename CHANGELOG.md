@@ -8,6 +8,36 @@ released in lockstep, so they always share a version even when only some of them
 
 ### Added
 
+- **Noise transport encryption wired into the live RPC transport (increment 2,
+  `ntk-rpc`)** — `TcpServer::with_noise(identity)` makes every accepted connection complete
+  a `Noise_IK_25519_ChaChaPoly_SHA256` handshake before a single envelope is read or
+  written; a plaintext peer's first frame cannot parse as a handshake message, so the
+  connection dies there — that *is* the enforcement, with no separate mode to misconfigure.
+  `TcpRpcClient::connect_noise(addr, device, …, identity, pin)` is the initiator side: the
+  pin is the peer's announced X25519 static (from its signed `here_i_am`), and a peer that
+  cannot prove it fails with `RpcError::Noise`, never a plaintext fallback. The sealed
+  connection is presented as a plain `AsyncRead + AsyncWrite` stream (`NoiseStream`), so
+  `Framed`/`EnvelopeCodec`/the per-connection actor are byte-identical to the plaintext
+  path above it; handshake and transport messages use the same 4-byte length framing zcd
+  uses for envelopes. `Auth` gains additive field 6 `noise_static` — the sender's announced
+  encryption key — which the signature does *not* cover (the canonical signing encoding is
+  method+payload+sequence), so older peers ignore it exactly like the PQ fields; the server
+  cross-checks that every authenticated message on an encrypted connection asserts the same
+  static the handshake proved, and kills the connection on disagreement. Covered over real
+  loopback TCP: encrypted round trip + multiplexing, plaintext-never-reaches-the-handler,
+  wrong-pin rejection at the handshake, and the assertion cross-check. `ntkd`-side key
+  persistence (`noise.key`), the announcement plumbing, and the `require_encryption`-style
+  config setting are the remaining increment-2 wiring; with no identity configured the
+  daemon behaves exactly as before.
+
+- **README rewritten around the tech story** — the opening now states what the project is
+  (centreless L3 mesh; the daemon owns real kernel routing tables via netlink, no TUN, no
+  `ip`/`iptables` shelling) and what distinguishes it (PQ hybrid identity, Noise IK
+  transport crypto, pure-Rust `unsafe`-free crypto stack, configurable address space,
+  single-owner actors), with canonical home pointed at this repository and the M0Rf30
+  lineage stated rather than implied. Test-count and transport-crypto sections refreshed to
+  the verified 700-passed / 25-ignored state.
+
 - **Noise transport-encryption core for node-to-node RPC (increment 1, `ntk-rpc`)** —
   `Noise_IK_25519_ChaChaPoly_SHA256` identities and handshake over `snow` with default
   features off (pure RustCrypto; no `ring`/`p256`/`pqcrypto` in the tree). `NoiseIdentity`

@@ -19,6 +19,7 @@ use ntk_proto::v1::{
     ResponsePayload, TypedValue,
 };
 use prost::Message;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
@@ -26,6 +27,7 @@ use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
 
 use crate::codec::EnvelopeCodec;
+use crate::noise::{NoiseIdentity, STATIC_KEY_LEN, secure_accept};
 
 /// Server-side dispatch seam: decodes a [`MethodCall`] and produces its
 /// [`ResponsePayload`] outcome, or a [`RemoteError`] — the wire-carried
@@ -137,6 +139,7 @@ pub struct TcpServer {
     listener: TcpListener,
     max_frame_length: usize,
     limits: ServerLimits,
+    noise: Option<NoiseIdentity>,
 }
 
 impl TcpServer {
@@ -148,6 +151,7 @@ impl TcpServer {
             listener,
             max_frame_length,
             limits: ServerLimits::default(),
+            noise: None,
         })
     }
 
@@ -155,6 +159,19 @@ impl TcpServer {
     #[must_use]
     pub fn with_limits(mut self, limits: ServerLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Enables Noise IK transport encryption: every accepted connection must
+    /// complete a [`crate::noise::secure_accept`] handshake before any envelope
+    /// is read or written, and the peer's learned static is cross-checked
+    /// against the key its first authenticated message asserts. A plaintext
+    /// peer's first frame cannot parse as a handshake message, so this is also
+    /// the enforcement point — an encrypted server simply does not speak to
+    /// plaintext clients.
+    #[must_use]
+    pub fn with_noise(mut self, identity: NoiseIdentity) -> Self {
+        self.noise = Some(identity);
         self
     }
 
@@ -169,6 +186,7 @@ impl TcpServer {
     pub async fn serve(self, handler: Arc<dyn RpcHandler>, cancel: CancellationToken) {
         let mut connections = JoinSet::new();
         let slots = Arc::new(Semaphore::new(self.limits.max_connections.max(1)));
+        let noise = self.noise.clone();
         loop {
             let permit = tokio::select! {
                 biased;
@@ -190,8 +208,17 @@ impl TcpServer {
                             let conn_cancel = cancel.child_token();
                             let max_frame_length = self.max_frame_length;
                             let limits = self.limits;
+                            let noise_for_conn = noise.clone();
                             connections.spawn(async move {
-                                serve_connection(stream, max_frame_length, limits, handler, conn_cancel).await;
+                                serve_connection(
+                                    stream,
+                                    max_frame_length,
+                                    limits,
+                                    handler,
+                                    conn_cancel,
+                                    noise_for_conn,
+                                )
+                                .await;
                                 drop(permit);
                             });
                         }
@@ -250,8 +277,43 @@ async fn serve_connection(
     limits: ServerLimits,
     handler: Arc<dyn RpcHandler>,
     cancel: CancellationToken,
+    noise: Option<NoiseIdentity>,
 ) {
-    let framed = Framed::new(stream, EnvelopeCodec::new(max_frame_length));
+    match noise {
+        None => {
+            let framed = Framed::new(stream, EnvelopeCodec::new(max_frame_length));
+            serve_framed(framed, None, max_frame_length, limits, handler, cancel).await;
+        }
+        Some(identity) => match secure_accept(stream, &identity).await {
+            Err(error) => {
+                // An encrypted server speaks Noise only: a plaintext peer's
+                // first frame cannot parse as a handshake message, so the
+                // connection dies here. That is the enforcement.
+                tracing::warn!(%error, "ntk-rpc: connection rejected: no Noise IK handshake from peer");
+            }
+            Ok(secure) => {
+                let expected = secure.remote_static();
+                let framed = Framed::new(secure, EnvelopeCodec::new(max_frame_length));
+                serve_framed(framed, expected, max_frame_length, limits, handler, cancel).await;
+            }
+        },
+    }
+}
+
+/// The per-connection protocol loop, generic over the byte stream so the same
+/// code serves plaintext sockets and [`NoiseStream`]s alike. `expected_static`
+/// is `Some` on encrypted connections: the peer's handshake static, which its
+/// first authenticated message must then assert in `Auth.noise_static`.
+async fn serve_framed<S>(
+    framed: Framed<S, EnvelopeCodec>,
+    expected_static: Option<[u8; STATIC_KEY_LEN]>,
+    max_frame_length: usize,
+    limits: ServerLimits,
+    handler: Arc<dyn RpcHandler>,
+    cancel: CancellationToken,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut sink, mut stream) = framed.split();
     let (write_tx, mut write_rx) = mpsc::channel::<Envelope>(limits.reply_queue.max(1));
     let writer_dead = CancellationToken::new();
@@ -359,6 +421,29 @@ async fn serve_connection(
                             }
                             continue;
                         };
+                        // Encrypted connection: the handshake proved possession
+                        // of one static key; every authenticated message must
+                        // assert that same key, or transport and assertion
+                        // disagree and the connection is untrustworthy end to
+                        // end. Messages without `Auth` are not this check's
+                        // concern — whether auth is required at all is
+                        // `require_auth`'s decision, one layer up.
+                        if let Some(expected) = expected_static
+                            && let Some(auth) = envelope.auth.as_ref()
+                        {
+                            let asserted = auth
+                                .noise_static
+                                .as_slice()
+                                .try_into()
+                                .map(|key: [u8; STATIC_KEY_LEN]| key == expected)
+                                .unwrap_or(false);
+                            if !asserted {
+                                tracing::warn!(
+                                    "ntk-rpc: encrypted peer asserted a Noise static that does not match its handshake; closing"
+                                );
+                                break;
+                            }
+                        }
                         let auth = envelope.auth;
                         // BroadcastRequest/BroadcastAck never arrive on a
                         // stream connection in this design (they are UDP-only,

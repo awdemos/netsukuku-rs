@@ -2158,6 +2158,7 @@ mod origin_auth_tests {
             signer_key: vec![0u8; 3],
             sequence: 0,
             signature: vec![0u8; 3],
+            noise_static: Vec::new(),
         };
         let mf = mf_for(&topology, &[1, 1], p_id, Some(garbage_auth));
         servant_handle.forward_msg(mf).await;

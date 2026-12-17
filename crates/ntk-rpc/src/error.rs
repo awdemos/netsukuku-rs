@@ -46,6 +46,12 @@ pub enum RpcError {
     #[error(transparent)]
     VersionMismatch(#[from] VersionMismatch),
 
+    /// A Noise handshake or transport failure on an encrypted connection
+    /// (see the `noise` module). Authentication failures surface here, not as
+    /// a generic I/O error: a rejected pin must never look like a flaky link.
+    #[error("noise: {0}")]
+    Noise(#[from] crate::noise::NoiseError),
+
     /// A decoded `Envelope`/`Request`/`Response` was missing a field this
     /// implementation requires (e.g. `Response.outcome` unset).
     #[error("malformed envelope: {0}")]

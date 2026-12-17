@@ -19,7 +19,7 @@ ntk-proto.workspace = true
 snow.workspace = true
 curve25519-dalek.workspace = true
 getrandom.workspace = true
-tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "sync", "macros", "time"] }
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "sync", "macros", "time", "io-util"] }
 tokio-util = { workspace = true, features = ["codec"] }
 futures.workspace = true
 bytes.workspace = true

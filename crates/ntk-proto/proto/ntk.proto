@@ -89,6 +89,15 @@ message Auth {
   // upstream Vala implementation, which has no post-quantum support).
   bytes pq_signer_key = 4;
   bytes pq_signature = 5;
+  // Transport-encryption extension: the sender's 32-byte X25519 Noise static
+  // public key (`ntk-rpc`'s `NoiseIdentity`, pattern Noise_IK_25519_ChaChaPoly_
+  // SHA256), present when the sender has transport encryption enabled. Purely
+  // declarative — the signature does NOT cover it (the canonical signing
+  // encoding is method+payload+sequence, see `ntk_proto::auth`), and an older
+  // peer ignores it entirely, exactly like fields 4/5. Its trust comes from
+  // the signature on the message carrying it: a verified Auth asserting this
+  // static binds the encryption key to the already-authenticated identity.
+  bytes noise_static = 6;
 }
 
 // ---------------------------------------------------------------------------
