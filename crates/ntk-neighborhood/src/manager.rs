@@ -634,7 +634,8 @@ where
             signing_key: config.signing_key.map(StdArc::new),
             noise_static: config.noise_static,
             sequence_counter: StdArc::new(AtomicU64::new(initial_sequence())),
-            sequence_guard: SequenceGuard::new(),
+            sequence_guard: SequenceGuard::new()
+                .with_reorder_window(ntk_proto::auth::DEFAULT_REORDER_WINDOW_US),
             require_auth: config.require_auth,
         };
         let handle = Handle {

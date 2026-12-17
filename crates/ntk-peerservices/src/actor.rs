@@ -629,7 +629,8 @@ impl Manager {
             msg_id_hasher: std::collections::hash_map::RandomState::new(),
             snapshot_tx,
             events_tx: events_tx.clone(),
-            origin_replay: ntk_proto::auth::SequenceGuard::new(),
+            origin_replay: ntk_proto::auth::SequenceGuard::new()
+                .with_reorder_window(ntk_proto::auth::DEFAULT_REORDER_WINDOW_US),
         };
         let handle = Handle {
             topology,

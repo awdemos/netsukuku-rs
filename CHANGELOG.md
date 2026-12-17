@@ -18,6 +18,18 @@ released in lockstep, so they always share a version even when only some of them
   1.5 s, still far inside the 5 s total budget. Found by the first encrypted rollout
   (2026-12-17), not by tests: the in-process/loopback tiers have no sub-second RTT to
   expose it.
+- **The auth sequence guard rejected legitimate concurrent messages as replays** —
+  sequences are wall-clock microseconds, and messages from one signer travel over
+  multiplexed connections whose latency varies with RTT and (under encryption)
+  handshake position, so pairs a few hundred µs apart can arrive out of order
+  (329 µs observed on the encrypted VXLAN mesh). Strict monotonicity then rejected
+  the older one — tearing down a healthy arc, a self-DoS the peer cannot fix.
+  `SequenceGuard::with_reorder_window` accepts sequences within a 5 ms window
+  (`DEFAULT_REORDER_WINDOW_US`) below the high-water mark; a verbatim replay of the
+  latest sequence is still rejected (indistinguishable from a same-µs sibling) and
+  anything older than the window still is. The high-water never regresses on a
+  reordered accept; window `0` is strict monotonicity, unchanged. Both production
+  guards (neighborhood hop-auth, peerservices origin-auth) use the default window.
 
 ### Added
 

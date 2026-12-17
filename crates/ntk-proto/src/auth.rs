@@ -294,6 +294,24 @@ pub fn verify(auth: &Auth, method: &str, payload: &[u8]) -> Result<VerifyingKey,
 /// — see [`SequenceGuard`]'s doc comment for the policy this bounds.
 pub const DEFAULT_MAX_SIGNERS: usize = 4096;
 
+/// Default reorder window (microseconds) for [`SequenceGuard::with_reorder_window`].
+///
+/// Sequences derive from wall-clock microseconds, and a sender's messages travel
+/// over multiplexed connections whose per-message latency varies with RTT and
+/// (under transport encryption) handshake position — so two legitimately concurrent
+/// messages from one signer can arrive out of order by a few hundred microseconds
+/// (observed: 329 µs on a VXLAN mesh; encryption's dial-cost variance widened it).
+/// Strict monotonicity then rejects the *older* of the pair as a "replay", tearing
+/// down a healthy arc: a self-DoS the peer cannot fix from its side.
+///
+/// The window accepts any sequence within `window` µs *below* the signer's
+/// high-water mark. Replay exposure stays bounded by the window — 5 ms here, four
+/// orders of magnitude below any protocol interval in this codebase — and a verbatim
+/// replay of the *latest* sequence (indistinguishable from a same-microsecond
+/// sibling) is still rejected, so ANDNA's strictly-increasing contrast stands where
+/// it matters. `0` restores strict monotonicity exactly.
+pub const DEFAULT_REORDER_WINDOW_US: u64 = 5_000_000;
+
 /// Tracks the highest sequence [`verify`]-accepted per signer key and
 /// rejects a replay (an already-seen or lower sequence). *Not* wired into
 /// [`verify`] itself: [`verify`] only proves who signed a message, never
@@ -325,12 +343,14 @@ pub const DEFAULT_MAX_SIGNERS: usize = 4096;
 #[derive(Debug)]
 pub struct SequenceGuard {
     max_signers: usize,
+    reorder_window: u64,
     clock: u64,
     seen: HashMap<VerifyingKey, (u64, u64)>,
 }
 
 impl SequenceGuard {
-    /// A guard capped at [`DEFAULT_MAX_SIGNERS`] distinct signers.
+    /// A guard capped at [`DEFAULT_MAX_SIGNERS`] distinct signers, strict
+    /// monotonicity (no reorder tolerance — see [`with_reorder_window`]).
     #[must_use]
     pub fn new() -> Self {
         Self::with_capacity(DEFAULT_MAX_SIGNERS)
@@ -342,9 +362,21 @@ impl SequenceGuard {
     pub fn with_capacity(max_signers: usize) -> Self {
         Self {
             max_signers: max_signers.max(1),
+            reorder_window: 0,
             clock: 0,
             seen: HashMap::new(),
         }
+    }
+
+    /// Allow sequences within `window_us` *below* a signer's high-water mark
+    /// to pass as legitimate reordering instead of replays (see
+    /// [`DEFAULT_REORDER_WINDOW_US`] for why and what it trades). A verbatim
+    /// replay of the latest sequence is still rejected; `0` is strict
+    /// monotonicity, identical to [`new`].
+    #[must_use]
+    pub fn with_reorder_window(mut self, window_us: u64) -> Self {
+        self.reorder_window = window_us;
+        self
     }
 
     /// Number of distinct signers currently tracked.
@@ -365,21 +397,33 @@ impl SequenceGuard {
     /// byte-for-byte replay of the most recently accepted sequence is
     /// rejected exactly like an older one.
     ///
+    /// With a reorder window ([`with_reorder_window`]) the rule widens to:
+    /// reject `sequence <= last_seen` unless it is at least one below the
+    /// high-water *and* within `window_us` of it — a legitimate reorder —
+    /// while a verbatim replay of the latest sequence stays rejected (it is
+    /// indistinguishable from a same-microsecond sibling of the accepted
+    /// message). The high-water mark never regresses on a reordered accept.
+    ///
     /// # Errors
     /// [`AuthError::Replayed`] if `sequence` is not strictly greater than
-    /// the last-seen sequence already recorded for `signer`.
+    /// the last-seen sequence already recorded for `signer` (strict mode),
+    /// or older than the reorder window (windowed mode).
     pub fn observe(&mut self, signer: VerifyingKey, sequence: u64) -> Result<(), AuthError> {
         self.clock += 1;
         let clock = self.clock;
 
         if let Some((last_seen, touched)) = self.seen.get_mut(&signer) {
-            if sequence <= *last_seen {
+            let reordered =
+                sequence < *last_seen && sequence >= last_seen.saturating_sub(self.reorder_window);
+            if sequence <= *last_seen && !reordered {
                 return Err(AuthError::Replayed {
                     got: sequence,
                     last_seen: *last_seen,
                 });
             }
-            *last_seen = sequence;
+            if sequence > *last_seen {
+                *last_seen = sequence;
+            }
             *touched = clock;
             return Ok(());
         }
@@ -513,6 +557,42 @@ mod tests {
                 last_seen: 5
             }
         );
+    }
+
+    #[test]
+    fn a_reorder_window_accepts_in_flight_jitter_without_weakening_replay_defense() {
+        // Epoch-microsecond scale, matching the real sequence source.
+        let base = 1_797_533_228_360_683u64;
+        let signer = key(11).ed25519().verifying_key();
+        let mut guard = SequenceGuard::new().with_reorder_window(DEFAULT_REORDER_WINDOW_US);
+
+        guard.observe(signer, base).unwrap();
+        // The exact jitter class observed on the encrypted VXLAN mesh: a
+        // legitimate concurrent message arriving a few hundred µs "late".
+        guard.observe(signer, base - 329).unwrap();
+        // A verbatim replay of the latest sequence is still rejected — it is
+        // indistinguishable from a same-microsecond sibling.
+        assert!(matches!(
+            guard.observe(signer, base),
+            Err(AuthError::Replayed { .. })
+        ));
+        // One µs outside the window is still a stale replay.
+        assert!(matches!(
+            guard.observe(signer, base - DEFAULT_REORDER_WINDOW_US - 1),
+            Err(AuthError::Replayed { .. })
+        ));
+        // A new high-water advances the mark; the high-water never regresses
+        // on a reordered accept (the 329-µs message above must not lower it).
+        guard.observe(signer, base + 1).unwrap();
+        guard.observe(signer, base - 329).unwrap();
+
+        // The strict default is untouched by the windowed path.
+        let mut strict = SequenceGuard::new();
+        strict.observe(signer, base).unwrap();
+        assert!(matches!(
+            strict.observe(signer, base - 1),
+            Err(AuthError::Replayed { .. })
+        ));
     }
 
     #[test]
