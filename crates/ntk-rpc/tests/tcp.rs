@@ -287,6 +287,10 @@ async fn an_unreading_peer_cannot_pin_the_connection_past_cancellation() {
     // observed rather than guessed.
     let progress = Arc::new(AtomicU64::new(0));
     let counter = progress.clone();
+    // A dup'd fd for the phase-2 poke below: `conn` moves into the sender, and
+    // a dup shares the same socket state (liveness, window, RST/FIN) without
+    // touching the sender's own handles.
+    let probe_stream = conn.get_ref().try_clone().expect("dup client socket");
     let sender = tokio::spawn(async move {
         for i in 0..2_000_000u64 {
             let envelope = Envelope::request(
@@ -340,15 +344,21 @@ async fn an_unreading_peer_cannot_pin_the_connection_past_cancellation() {
         let _ = tokio::join!(&mut sender, &mut server_task);
     })
     .await;
-    assert!(
-        done.is_ok(),
-        "cancellation must not be pinned by an unreading peer \
-         (diagnostics: sender_finished={} server_task_finished={} — \
-         if the sender is finished but the server is not, the connection \
-         task or serve()'s final join is what hung)",
-        sender.is_finished(),
-        server_task.is_finished(),
-    );
+    if done.is_err() {
+        // Phase 2: is the client's socket actually dead? If `writable` errors,
+        // the kernel closed it and the parked send's failure to wake is a
+        // reactor-level surprise; if it succeeds, something still holds the
+        // socket open server-side despite `serve()` having returned.
+        let poke = tokio::time::timeout(Duration::from_secs(3), probe_stream.writable()).await;
+        panic!(
+            "cancellation must not be pinned by an unreading peer \
+             (diagnostics: sender_finished={} server_task_finished={} \
+             socket_poke={:?})",
+            sender.is_finished(),
+            server_task.is_finished(),
+            poke.map(|r| r.map(|_| "alive").map_err(|e| e.to_string())),
+        );
+    }
 }
 
 #[tokio::test]
