@@ -3,3 +3,8 @@
 /research/related/
 /research/papers/
 /research/specs/
+
+# Machine-local cargo provisioning (awdemos-cargo-target-provision) writes an
+# absolute target-dir here; it must never be committed — CI and fresh clones
+# would inherit a path that does not exist on their filesystem.
+.cargo/config.toml
