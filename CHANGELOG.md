@@ -30,6 +30,21 @@ released in lockstep, so they always share a version even when only some of them
   anything older than the window still is. The high-water never regresses on a
   reordered accept; window `0` is strict monotonicity, unchanged. Both production
   guards (neighborhood hop-auth, peerservices origin-auth) use the default window.
+- **A single lost confirmation frame no longer evicts a healthy arc** — the arc
+  monitor/confirmation treated *any* nop failure as definitive and removed the arc
+  on the first strike, and the confirmation task then exited, so one VXLAN-lost
+  frame on a perfectly alive peer churned the arc forever (measured: ~5
+  self-healing teardowns/min per cross-host pair on the demo cadence; qspn routes
+  under the flapping arc churned with it). Failures are now classified: definitive
+  ones (refused/killed/malformed) still tear down immediately; *timeouts* — which
+  cannot distinguish "dead" from "one frame lost" — need `NOP_TIMEOUT_TOLERANCE`
+  (3) consecutive strikes, reset by any success, and the confirmation task now
+  survives every outcome instead of exiting after its first error. Worst-case
+  dead-peer detection moves to 3× the monitor tick (~90 s at the production 28-30 s
+  default; qspn's own 10 s arc timeout keeps routing away from a dead peer long
+  before then). Found by the encrypted-rollout control experiment: the churn was
+  identical with `encryption = off`, i.e. a pre-existing liveness-policy defect the
+  encryption work merely made visible.
 
 ### Added
 

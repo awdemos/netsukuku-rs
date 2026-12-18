@@ -132,6 +132,10 @@ struct ArcEntry {
     /// Never consulted once `cost` is `Some` (see that method's own doc for why), so it is not
     /// reset on a later `NoRtt` — there is no later `NoRtt` that reads it.
     consecutive_no_rtt: u32,
+    /// Consecutive [`MonitorOutcome::NopTimedOut`] results — [`Manager::handle_monitor_result`]'s
+    /// clock for [`NOP_TIMEOUT_TOLERANCE`]. Any non-timeout failure removes the arc immediately
+    /// (see that method), and any [`MonitorOutcome::NopSucceeded`] resets this to zero.
+    consecutive_nop_timeouts: u32,
     /// This arc's pinned sender identity, once a message on it has verified — `None` until
     /// then. Mirrors `ntk_andna::record::HostedRecord::owner_key`'s pinning contract ("a
     /// renewal MUST be signed by this same key", `crates/ntk-andna/src/record.rs:166`): once
@@ -216,7 +220,16 @@ enum Command {
 }
 
 enum MonitorOutcome {
+    /// The confirmation/monitor nop failed with a *definitive* error (refused,
+    /// killed, malformed, …): the peer is gone or hostile, tear the arc now.
     NopFailed,
+    /// The nop *timed out* — ambiguous: the peer may be congested, a packet
+    /// may have been lost, or the peer may be gone. [`NOP_TIMEOUT_TOLERANCE`]
+    /// consecutive timeouts are required before tearing down, so one lost
+    /// frame on a healthy link no longer evicts a healthy arc.
+    NopTimedOut,
+    /// The nop succeeded — resets the timeout tolerance.
+    NopSucceeded,
     NoRtt,
     FirstSample(u64),
     Sample(u64),
@@ -580,6 +593,19 @@ const PENDING_ARC_TTL: Duration = Duration::from_secs(180);
 /// break every one of them. A named, documented constant is exactly as tunable at its one
 /// definition site and adds no such surface.
 const NO_RTT_FALLBACK_THRESHOLD: u32 = 3;
+
+/// Consecutive ambiguous ([`MonitorOutcome::NopTimedOut`]) confirmation failures
+/// before an arc is torn down. Rationale, same family as [`NO_RTT_FALLBACK_THRESHOLD`]:
+/// a timeout does not discriminate "peer dead" from "one frame lost", and the
+/// encrypted-mesh rollout measured what single-strike teardown costs — a peer that
+/// times out one confirmation every ~30 s (VXLAN loss on a 200 ms demo cadence)
+/// gets evicted forever while being perfectly alive, churning qspn routes under it.
+/// Three strikes bounds worst-case dead-peer detection at 3× the monitor tick
+/// (~90 s at the production 28-30 s default, ~1 s on the demo cadence) — and qspn's
+/// own 10 s arc timeout keeps routing away from a dead peer long before then, so
+/// the tolerance costs liveness almost nothing while ending the churn. Definitive
+/// failures ([`MonitorOutcome::NopFailed`]) still tear down on the first strike.
+const NOP_TIMEOUT_TOLERANCE: u32 = 3;
 
 /// The fallback [`ntk_common::Cost::Finite`] magnitude (microseconds, matching that type's own
 /// unit) [`NO_RTT_FALLBACK_THRESHOLD`] publishes. Deliberately coarse: `1_000_000`us (1s) is on
@@ -1182,6 +1208,7 @@ where
                 monitor_cancel: CancellationToken::new(),
                 created_at: tokio::time::Instant::now(),
                 consecutive_no_rtt: 0,
+                consecutive_nop_timeouts: 0,
                 verified_key: verified.map(|(key, _, _)| key),
             },
         );
@@ -1319,6 +1346,7 @@ where
                     monitor_cancel: CancellationToken::new(),
                     created_at: tokio::time::Instant::now(),
                     consecutive_no_rtt: 0,
+                    consecutive_nop_timeouts: 0,
                     verified_key: verified.map(|(key, _, _)| key),
                 },
             );
@@ -1762,6 +1790,19 @@ where
     async fn handle_monitor_result(&mut self, key: String, outcome: MonitorOutcome) {
         match outcome {
             MonitorOutcome::NopFailed => self.remove_my_arc(&key, false).await,
+            MonitorOutcome::NopSucceeded => {
+                if let Some(entry) = self.arcs.get_mut(&key) {
+                    entry.consecutive_nop_timeouts = 0;
+                }
+            }
+            MonitorOutcome::NopTimedOut => {
+                if let Some(entry) = self.arcs.get_mut(&key) {
+                    entry.consecutive_nop_timeouts += 1;
+                    if entry.consecutive_nop_timeouts >= NOP_TIMEOUT_TOLERANCE {
+                        self.remove_my_arc(&key, false).await;
+                    }
+                }
+            }
             MonitorOutcome::NoRtt => {
                 // An arc that already has a published cost keeps today's behaviour exactly:
                 // nothing moves, nothing is emitted (pinned by
@@ -1938,10 +1979,15 @@ async fn run_arc_monitor(ctx: ArcMonitorContext, cancel: CancellationToken) {
         if cancel.is_cancelled() {
             return;
         }
-        if nop_result.is_err() {
+        if let Err(error) = &nop_result {
+            let outcome = if matches!(error, ntk_rpc::RpcError::Timeout) {
+                MonitorOutcome::NopTimedOut
+            } else {
+                MonitorOutcome::NopFailed
+            };
             let _ = ctx.commands.send(Command::MonitorResult {
                 key: ctx.key.clone(),
-                outcome: MonitorOutcome::NopFailed,
+                outcome,
             });
             return;
         }
@@ -1990,6 +2036,9 @@ async fn run_arc_monitor(ctx: ArcMonitorContext, cancel: CancellationToken) {
 /// downstream dependents, so it can afford the round-trip its job actually requires.
 async fn run_arc_confirmation(ctx: ArcMonitorContext, cancel: CancellationToken) {
     let mut ticks: u64 = 0;
+    // Success is only reported *after* a failure (resetting a zero tolerance is
+    // a no-op, and silence keeps the healthy path off the command channel).
+    let mut reported_failure = false;
     loop {
         let wait = ctx.timing.next_arc_monitor_wait();
         tokio::select! {
@@ -2033,13 +2082,35 @@ async fn run_arc_confirmation(ctx: ArcMonitorContext, cancel: CancellationToken)
         if cancel.is_cancelled() {
             return;
         }
-        if result.is_err() {
-            let _ = ctx.commands.send(Command::MonitorResult {
-                key: ctx.key.clone(),
-                outcome: MonitorOutcome::NopFailed,
-            });
-            return;
-        }
+        let outcome = match &result {
+            Ok(_) => {
+                // Only report success *after* a reported failure: resetting an
+                // already-zero tolerance is a no-op, and staying silent keeps
+                // the healthy path off the command channel entirely (and keeps
+                // the monitor task's first sample the first feedback command,
+                // which tests and operators rely on).
+                if !reported_failure {
+                    continue;
+                }
+                reported_failure = false;
+                MonitorOutcome::NopSucceeded
+            }
+            // A timeout is ambiguous (lost frame, congestion, or a dead peer);
+            // anything else is definitive. The task must survive every outcome —
+            // the tolerance clock lives in the manager, and a dead task would
+            // silently stop confirming a *surviving* arc.
+            Err(error) => {
+                reported_failure = true;
+                match error {
+                    ntk_rpc::RpcError::Timeout => MonitorOutcome::NopTimedOut,
+                    _ => MonitorOutcome::NopFailed,
+                }
+            }
+        };
+        let _ = ctx.commands.send(Command::MonitorResult {
+            key: ctx.key.clone(),
+            outcome,
+        });
     }
 }
 
@@ -2094,6 +2165,7 @@ mod tests {
             monitor_cancel: CancellationToken::new(),
             created_at: tokio::time::Instant::now(),
             consecutive_no_rtt: 0,
+            consecutive_nop_timeouts: 0,
             verified_key: None,
         }
     }
@@ -3569,6 +3641,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_consecutive_nop_timeouts_keep_the_arc_and_the_third_removes_it() {
+        let (mut mgr, _self_rx) = test_manager(NodeId::from_raw(1).unwrap(), true);
+        mgr.arcs.insert(
+            "bb:bb".to_owned(),
+            arc_entry(
+                NodeId::from_raw(2).unwrap(),
+                "bb:bb",
+                "169.254.0.2",
+                "eth0",
+                ArcState::Established,
+                Some(Cost::Finite(1000)),
+            ),
+        );
+
+        // The encrypted-mesh churn case: one lost confirmation frame on a
+        // healthy link must not evict the arc.
+        mgr.handle_monitor_result("bb:bb".to_owned(), MonitorOutcome::NopTimedOut)
+            .await;
+        assert!(
+            mgr.arcs.contains_key("bb:bb"),
+            "the first ambiguous timeout must keep the arc"
+        );
+        mgr.handle_monitor_result("bb:bb".to_owned(), MonitorOutcome::NopTimedOut)
+            .await;
+        assert!(
+            mgr.arcs.contains_key("bb:bb"),
+            "two strikes must keep the arc — tolerance is {}, not 1",
+            NOP_TIMEOUT_TOLERANCE
+        );
+        mgr.handle_monitor_result("bb:bb".to_owned(), MonitorOutcome::NopTimedOut)
+            .await;
+        assert!(
+            !mgr.arcs.contains_key("bb:bb"),
+            "sustained ambiguity past the tolerance must still tear the arc down"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_definitive_nop_failure_removes_the_arc_on_the_first_strike() {
+        let (mut mgr, _self_rx) = test_manager(NodeId::from_raw(1).unwrap(), true);
+        mgr.arcs.insert(
+            "bb:bb".to_owned(),
+            arc_entry(
+                NodeId::from_raw(2).unwrap(),
+                "bb:bb",
+                "169.254.0.2",
+                "eth0",
+                ArcState::Established,
+                Some(Cost::Finite(1000)),
+            ),
+        );
+        mgr.handle_monitor_result("bb:bb".to_owned(), MonitorOutcome::NopFailed)
+            .await;
+        assert!(
+            !mgr.arcs.contains_key("bb:bb"),
+            "a refused/killed/malformed nop is a definitive death signal — no tolerance"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_nop_resets_the_timeout_tolerance() {
+        let (mut mgr, _self_rx) = test_manager(NodeId::from_raw(1).unwrap(), true);
+        mgr.arcs.insert(
+            "bb:bb".to_owned(),
+            arc_entry(
+                NodeId::from_raw(2).unwrap(),
+                "bb:bb",
+                "169.254.0.2",
+                "eth0",
+                ArcState::Established,
+                Some(Cost::Finite(1000)),
+            ),
+        );
+        mgr.handle_monitor_result("bb:bb".to_owned(), MonitorOutcome::NopTimedOut)
+            .await;
+        mgr.handle_monitor_result("bb:bb".to_owned(), MonitorOutcome::NopTimedOut)
+            .await;
+        mgr.handle_monitor_result("bb:bb".to_owned(), MonitorOutcome::NopSucceeded)
+            .await;
+        mgr.handle_monitor_result("bb:bb".to_owned(), MonitorOutcome::NopTimedOut)
+            .await;
+        assert!(
+            mgr.arcs.contains_key("bb:bb"),
+            "intermittent timeouts with successes in between must not accumulate to teardown"
+        );
+        assert_eq!(mgr.arcs["bb:bb"].consecutive_nop_timeouts, 1);
+    }
+
+    #[tokio::test]
     async fn no_rtt_changes_nothing_and_emits_nothing() {
         let (mut mgr, _self_rx) = test_manager(NodeId::from_raw(1).unwrap(), true);
         mgr.arcs.insert(
@@ -3993,7 +4154,7 @@ mod tests {
     /// than looping or retrying (nothing left parked to ever un-wedge), and the same client
     /// proves the failure was genuinely transient — the very next call over it succeeds.
     #[tokio::test]
-    async fn run_arc_confirmation_reports_a_single_transient_local_error_and_then_exits() {
+    async fn run_arc_confirmation_survives_a_transient_local_error_and_keeps_confirming() {
         #[derive(Debug)]
         struct UnicastOnlyStubFactory {
             client: FakeRpcClient,
@@ -4052,7 +4213,7 @@ mod tests {
             sequence_counter: StdArc::new(AtomicU64::new(0)),
         };
         let cancel = CancellationToken::new();
-        let task = tokio::spawn(run_arc_confirmation(ctx, cancel));
+        let task = tokio::spawn(run_arc_confirmation(ctx, cancel.clone()));
 
         let reported = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
@@ -4070,18 +4231,33 @@ mod tests {
             _ => panic!("expected exactly one MonitorResult{{NopFailed}}"),
         }
 
-        // Not wedged: the task that just reported the failure must actually finish, not stay
-        // parked retrying or waiting on a link that already failed once.
+        // The task must survive a transient failure: exiting after the first
+        // error was the defect — one lost frame silently stopped confirming a
+        // *surviving* arc, and the arc-registry churn that followed.
+        assert!(
+            !task.is_finished(),
+            "run_arc_confirmation must survive a transient failure and keep confirming"
+        );
+
+        // And it must actually keep working: the fake's failure schedule is
+        // one-shot, so the next tick confirms successfully.
+        let next = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the task must keep reporting after a transient failure, not hang")
+            .expect("commands channel closed");
+        match next {
+            Command::MonitorResult { outcome, .. } => assert!(
+                matches!(outcome, MonitorOutcome::NopSucceeded),
+                "after the one-shot failure passes, the task must confirm successfully again"
+            ),
+            _ => panic!("expected a second MonitorResult{{NopSucceeded}}"),
+        }
+
+        cancel.cancel();
         tokio::time::timeout(Duration::from_secs(2), task)
             .await
-            .expect("run_arc_confirmation must exit after reporting NopFailed, not hang")
+            .expect("run_arc_confirmation must exit when cancelled")
             .expect("run_arc_confirmation task panicked");
-
-        // Nothing else was ever reported -- exactly one failure, exactly one exit.
-        assert!(
-            rx.try_recv().is_err(),
-            "run_arc_confirmation must not report anything past its own single exit"
-        );
 
         // The fault was genuinely transient (scoped to call #1 alone, per `with_failure_at`):
         // the same link, asked again, now succeeds -- proving there is nothing left wedged at
