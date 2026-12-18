@@ -272,6 +272,7 @@ async fn spawn_node(
     });
     let started = lifecycle::run(
         NodeInputs {
+            arc_id_source: None,
             config: config(gsizes),
             neighborhood: neighborhood.clone(),
             registry: Arc::new(LinkRegistry::new()),

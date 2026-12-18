@@ -644,6 +644,7 @@ mod andna_socket_tests {
             .expect("valid test config");
         let started = lifecycle::run(
             NodeInputs {
+                arc_id_source: None,
                 config,
                 neighborhood,
                 registry: Arc::new(LinkRegistry::new()),

@@ -497,6 +497,22 @@ impl Manager {
                 }
             }
         }
+        // Drain what the channel already holds before breaking out of the loop
+        // above: `select!`'s cancel arm can win the coin flip against a command
+        // that was *sent* before the cancel but not yet *received* — and an
+        // unprocessed `Cmd::Background` is dropped with its future, the exact
+        // silent loss the reap below exists to prevent (a propagation scheduled
+        // microseconds before teardown must still be tracked, or the teardown
+        // has nothing to reap). Bounded and non-blocking: `try_recv` returns
+        // immediately once the channel is empty.
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            match cmd {
+                Cmd::Background(f) => {
+                    self.background.spawn(f);
+                }
+                cmd => self.state.handle(cmd),
+            }
+        }
         // The actor is going away. Close the command channel first so tracked
         // work waiting on it (retention timers selecting `closed()`) wakes
         // instead of sleeping out its window, then REAP the background set —

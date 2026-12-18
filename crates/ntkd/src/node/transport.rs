@@ -202,6 +202,7 @@ pub async fn start(
     };
     let started = lifecycle::run(
         NodeInputs {
+            arc_id_source: None,
             config: config.clone(),
             neighborhood: neighborhood.clone(),
             registry,

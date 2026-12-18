@@ -94,3 +94,54 @@ weeks, and needs no spec-drift maintenance (it tests the real code). The Lean
 spec remains the right artifact for the publication angle (first independent
 correctness artifact for QSPN — see note 04); build it after the harness, against
 invariants the harness has already shaken down.
+## First-run findings (2026-12-18, `crates/ntkd/tests/sim.rs`)
+
+Increments 1-3 landed in one pass: `tests/sim.rs` + `tests/sim/{prng,medium,harness,invariants}.rs`
+drive the real `lifecycle::run` and real neighborhood/qspn actors over `FakeRpcClient`/`FakeNetlink`
+on a paused current-thread runtime. What the first runs shook out:
+
+**Harness bugs the harness itself had (all fixed, all invisible at n=2):**
+
+1. *Unicast misroute* — the sim stub factory resolved every unicast to whichever node joined the
+   broadcast domain first (`peers_on(..).next()`), ignoring the arc's actual neighbour. Two-node
+   meshes cannot express this; a 3-node mesh froze one arc in `Discovered` forever. Fixed by
+   deriving the peer index from the `nic_mac` octet. Lesson: any harness shortcut that happens to
+   be correct at n=2 is a landmine at n=3.
+2. *Virtual-clock grant starvation* — the per-call policy grant (50 ms virtual) expired while
+   every mesh timer also advanced the same virtual clock; in-memory replies microseconds away
+   timed out. Default grant is now 5 s; only a genuine stall (blackhole/loss) should ever see it.
+3. *OS entropy in the driven code* — two per-process randomness sources leaked into replay:
+   `next_arc_monitor_wait`'s `RandomState` draw (fixed by a degenerate `[min, max]` interval in
+   the harness — no production change) and `DefaultArcIdSource` (OS-seeded; `ArcId`s tie-break
+   qspn ordering, so two runs of one seed could diverge). The latter got a real DI seam:
+   `NodeInputs::arc_id_source`, `None` in production, a seeded SplitMix64 counter in the sim.
+   Determinism is now structural, not lucky.
+
+**Production findings (real bugs, fixed):**
+
+4. *Coordinator cancel race* — `Manager::run`'s `select!` let the cancel arm win against a command
+   already *sent* but not yet *received*, dropping it with its future: `spawn_background` work
+   scheduled microseconds before teardown silently vanished (surfaced as a ~60% flake in
+   `teardown_reaps_tracked_background_work_instead_of_aborting_it`). Fix: drain the channel with
+   `try_recv` before the reap — the reap's own "must not race a still-applying propagation"
+   contract, extended to the command buffer. 10/10 after, was 2/5 before.
+5. *One-sided blackhole anchoring* — **upstream behaviour, faithfully inherited, recorded here so
+   it is not re-discovered**: when a path failure tears one direction but not the other (or a
+   re-discovery race lets one side re-export first), the surviving side's `request_arc` is dropped
+   with "already exported here (dest never told)" — `neighborhood.vala:497-500` — and the losing
+   side re-requests into the drop every `PENDING_ARC_TTL`, forever. An idle mesh has no data-plane
+   traffic to kill the anchored arc. `sustained_blackhole` pins the real contract (at least one
+   direction rebuilds); the gap stays visible in that test's comment. Fixing it means a protocol
+   change (a re-ack), deliberately not taken here.
+
+**Open item — seed 12, per-process stall (not yet root-caused):**
+
+`seeded_runs` seed 12 stalls ~1 run in 3 *processes* (never reproducible inside one process):
+both endpoints of the 0↔2 pair show `Established` neighbourhood arcs, qspn logged `add_arc` at
+cost 10 for both directions after a teardown cascade, yet the final route table carries the
+indirect cost 20 for 400+ virtual seconds. The failure dump now carries per-node qspn arc-event
+timelines (`mesh_with` subscribes before any await) to catch "added then silently withdrawn" —
+the implicit-withdrawal class from `revise.rs`, the highest-risk algorithm in the project — on
+the next occurrence. A loss-free forced repro of the teardown/rebuild path passes
+(`torn_pair_rebuilds_its_direct_route_after_heal`), so the stall needs the loss×ordering
+interaction; treat any future red as evidence, not noise.

@@ -720,6 +720,7 @@ pub async fn spawn_node(
     let routing_kernel = Arc::new(ntk_netlink::RealNetlink::new()?);
     let started = lifecycle::run(
         NodeInputs {
+            arc_id_source: None,
             config,
             neighborhood: neighborhood.clone(),
             registry,

@@ -319,6 +319,7 @@ async fn spawn_node(idx: u32, domains: &[&str], medium: &Arc<Medium>) -> SimNode
     });
     let started = lifecycle::run(
         NodeInputs {
+            arc_id_source: None,
             config: config(),
             neighborhood: neighborhood.clone(),
             registry: Arc::new(LinkRegistry::new()),
@@ -1045,6 +1046,7 @@ async fn spawn_real_node(
     let routing_kernel = Arc::new(ntk_netlink::RealNetlink::new()?);
     let started = lifecycle::run(
         NodeInputs {
+            arc_id_source: None,
             config,
             neighborhood: neighborhood.clone(),
             registry,
@@ -1580,6 +1582,7 @@ async fn spawn_real_negotiating_node(
     let routing_kernel = Arc::new(ntk_netlink::RealNetlink::new()?);
     let started = lifecycle::run(
         NodeInputs {
+            arc_id_source: None,
             config,
             neighborhood: neighborhood.clone(),
             registry,

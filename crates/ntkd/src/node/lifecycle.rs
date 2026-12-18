@@ -545,6 +545,14 @@ pub struct NodeInputs<K> {
     /// spawning `neighborhood`. See `crate::node::registry::encode_caller_id`'s doc for why
     /// this (not a peer-decodable [`crate::node::registry::LinkId`]) is what outbound qspn calls embed.
     pub my_id: ntk_neighborhood::NodeId,
+    /// Source of QSPN `ArcId`s. `None` (production) uses
+    /// [`ntk_qspn::DefaultArcIdSource`] — OS-seeded, which is right for a real
+    /// mesh where `ArcId`s need uniqueness, not reproducibility. The
+    /// deterministic simulation harness injects a per-node seeded counter
+    /// instead, so `ArcId` tie-breaks inside qspn are a function of the seed —
+    /// otherwise two runs of one seed can diverge on ordering alone
+    /// (`research/notes/07-deterministic-simulation.md`).
+    pub arc_id_source: Option<Arc<dyn ntk_qspn::ArcIdSource>>,
 }
 
 impl<K: std::fmt::Debug> std::fmt::Debug for NodeInputs<K> {
@@ -558,6 +566,10 @@ impl<K: std::fmt::Debug> std::fmt::Debug for NodeInputs<K> {
             .field("dialer", &"<dyn Dialer>")
             .field("initial_position", &self.initial_position)
             .field("preformed", &self.preformed)
+            .field(
+                "arc_id_source",
+                &self.arc_id_source.as_ref().map(|_| "<dyn ArcIdSource>"),
+            )
             .field("my_id", &self.my_id)
             .finish()
     }
@@ -743,6 +755,7 @@ async fn bootstrap_generation<K>(
     registry: Arc<LinkRegistry>,
     links: Arc<PeerLinks>,
     my_id: ntk_neighborhood::NodeId,
+    arc_id_source: Arc<dyn ntk_qspn::ArcIdSource>,
     kernel: KernelHandle<K>,
     table: u32,
     rule_priority: u32,
@@ -794,7 +807,7 @@ where
             ntk_qspn::QspnConfig::default(),
             qspn_stub_factory,
             Arc::new(ntk_qspn::FixedThreshold::default()),
-            Arc::new(ntk_qspn::DefaultArcIdSource::default()),
+            arc_id_source.clone(),
             cancel.child_token(),
         ),
         QspnOrigin::Entering {
@@ -806,7 +819,7 @@ where
             ntk_qspn::QspnConfig::default(),
             qspn_stub_factory,
             Arc::new(ntk_qspn::FixedThreshold::default()),
-            Arc::new(ntk_qspn::DefaultArcIdSource::default()),
+            arc_id_source.clone(),
             Vec::new(),
             Vec::new(),
             guest_gnode_level,
@@ -922,7 +935,10 @@ where
         initial_position,
         preformed,
         my_id,
+        arc_id_source,
     } = inputs;
+    let arc_id_source =
+        arc_id_source.unwrap_or_else(|| Arc::new(ntk_qspn::DefaultArcIdSource::default()));
     // Subscribed before the first `.await` below (preflight, key load, netlink installs, the
     // generation bootstrap): `broadcast` has no replay, and neighborhood is already live, so an
     // arc established during that window would otherwise be lost for good. The snapshot is also
@@ -1015,6 +1031,7 @@ where
         registry.clone(),
         links.clone(),
         my_id,
+        arc_id_source.clone(),
         kernel,
         table_allocator.main_table(),
         table_allocator.main_rule_priority(),
@@ -1060,6 +1077,7 @@ where
             address_octet: config.address_octet(),
             topology,
             my_id,
+            arc_id_source: arc_id_source.clone(),
             qspn: generation.qspn.clone(),
             identities: identities.clone(),
             neighborhood: neighborhood.clone(),
@@ -1135,6 +1153,10 @@ struct SteadyStateCtx<K> {
     address_octet: u8,
     topology: Topology,
     my_id: ntk_neighborhood::NodeId,
+    /// Resolved once per process: `NodeInputs::arc_id_source` or the OS-seeded
+    /// default. Migration rebuilds the generation, so the *same* source (and
+    /// its deterministic sequence, under the sim) must outlive a generation.
+    arc_id_source: Arc<dyn ntk_qspn::ArcIdSource>,
     qspn: ntk_qspn::QspnHandle,
     identities: ntk_identities::Handle,
     neighborhood: ntk_neighborhood::Handle,
@@ -1772,6 +1794,7 @@ where
         ctx.registry.clone(),
         ctx.links.clone(),
         ctx.my_id,
+        ctx.arc_id_source.clone(),
         KernelHandle(ctx.kernel.clone()),
         ctx.table_allocator.main_table(),
         ctx.table_allocator.main_rule_priority(),
@@ -1820,6 +1843,7 @@ where
                 ctx.registry.clone(),
                 ctx.links.clone(),
                 ctx.my_id,
+                ctx.arc_id_source.clone(),
                 KernelHandle(ctx.kernel.clone()),
                 ctx.table_allocator.main_table(),
                 ctx.table_allocator.main_rule_priority(),

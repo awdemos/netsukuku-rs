@@ -6,7 +6,27 @@ released in lockstep, so they always share a version even when only some of them
 
 ## [Unreleased]
 
+### Added
+
+- **Deterministic simulation harness** (`crates/ntkd/tests/sim.rs`) — the real
+  `lifecycle::run` and real neighborhood/qspn actors driven over in-memory doubles on a
+  paused, seeded, loss-injecting virtual clock: 3-node meshes converge, tear down, and
+  rebuild in seconds with a seed that maps to identical deliveries forever. First-run
+  findings, the one-sided-blackhole anchoring gap (`neighborhood.vala:497-500`, inherited
+  from upstream, pinned not fixed), and one open per-process stall (seed 12) are recorded
+  in `research/notes/07-deterministic-simulation.md`. Comes with a DI seam it needed:
+  `NodeInputs::arc_id_source` (`None` in production; a seeded counter in the sim, so
+  `ArcId` tie-breaks inside qspn are a function of the seed).
+
 ### Fixed
+
+- **The coordinator dropped in-flight work at teardown** — `Manager::run`'s `select!`
+  let the cancel arm win against a command already sent but not yet received, so a
+  `spawn_background` propagation scheduled microseconds before cancel vanished with its
+  future (the reap below it then had nothing to reap). The loop now drains the channel
+  with `try_recv` before reaping — the same "must not race a still-applying
+  propagation" contract, extended to the command buffer. Surfaced as a ~60% flake in
+  `teardown_reaps_tracked_background_work_instead_of_aborting_it`; 10/10 after.
 
 - **Encrypted cross-host first-dials exhausted their retry budget** — the lazy-dial
   per-attempt timeout (300 ms) was calibrated for plaintext TCP connects; with
