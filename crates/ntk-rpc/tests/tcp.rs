@@ -341,7 +341,12 @@ async fn an_unreading_peer_cannot_pin_the_connection_past_cancellation() {
     .await;
     assert!(
         done.is_ok(),
-        "cancellation must not be pinned by an unreading peer"
+        "cancellation must not be pinned by an unreading peer \
+         (diagnostics: sender_finished={} server_task_finished={} — \
+         if the sender is finished but the server is not, the connection \
+         task or serve()'s final join is what hung)",
+        sender.is_finished(),
+        server_task.is_finished(),
     );
 }
 
