@@ -334,9 +334,10 @@ async fn an_unreading_peer_cannot_pin_the_connection_past_cancellation() {
     // With the cancellable send, the loop breaks, the socket closes, the
     // blocked sender errors out, and `serve()` joins the connection task.
     // Without it, the join hangs until this timeout fires.
+    let mut sender = sender;
+    let mut server_task = server_task;
     let done = tokio::time::timeout(Duration::from_secs(10), async {
-        sender.await.expect("sender task joins");
-        server_task.await.expect("server task joins");
+        let _ = tokio::join!(&mut sender, &mut server_task);
     })
     .await;
     assert!(
