@@ -150,7 +150,7 @@ impl TcpRpcClient {
         Ok(Self::from_stream(stream, max_frame_length, call_timeout))
     }
 
-    /// Like [`connect_via`], but completes a Noise IK handshake before the
+    /// Like [`Self::connect_via`], but completes a Noise IK handshake before the
     /// connection is used: `identity` is this node's X25519 static, `pin` the
     /// peer's announced one (from its signed `here_i_am`). A peer that cannot
     /// prove the pinned key fails the handshake with [`RpcError::Noise`] —
@@ -187,7 +187,7 @@ impl TcpRpcClient {
     }
 
     /// Wraps an already handshaked [`NoiseStream`] — the encrypted counterpart
-    /// of [`from_stream`].
+    /// of [`Self::from_stream`].
     #[must_use]
     pub fn from_noise_stream(
         stream: NoiseStream<TcpStream>,

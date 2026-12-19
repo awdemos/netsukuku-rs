@@ -290,7 +290,16 @@ async fn an_unreading_peer_cannot_pin_the_connection_past_cancellation() {
     // A dup'd fd for the phase-2 poke below: `conn` moves into the sender, and
     // a dup shares the same socket state (liveness, window, RST/FIN) without
     // touching the sender's own handles.
-    let probe_stream = conn.get_ref().try_clone().expect("dup client socket");
+    let probe_stream = {
+        use std::os::fd::AsFd;
+        let owned: std::os::fd::OwnedFd = conn
+            .get_ref()
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("dup client socket");
+        let std_stream = std::net::TcpStream::from(owned);
+        tokio::net::TcpStream::from_std(std_stream).expect("tokio from_std")
+    };
     let sender = tokio::spawn(async move {
         for i in 0..2_000_000u64 {
             let envelope = Envelope::request(
