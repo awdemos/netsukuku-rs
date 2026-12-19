@@ -134,14 +134,19 @@ on a paused current-thread runtime. What the first runs shook out:
    direction rebuilds); the gap stays visible in that test's comment. Fixing it means a protocol
    change (a re-ack), deliberately not taken here.
 
-**Open item — seed 12, per-process stall (not yet root-caused):**
+**Production finding 6 (seed 12, fixed): debounced bad-link retry lost wakeup.**
 
-`seeded_runs` seed 12 stalls ~1 run in 3 *processes* (never reproducible inside one process):
-both endpoints of the 0↔2 pair show `Established` neighbourhood arcs, qspn logged `add_arc` at
-cost 10 for both directions after a teardown cascade, yet the final route table carries the
-indirect cost 20 for 400+ virtual seconds. The failure dump now carries per-node qspn arc-event
-timelines (`mesh_with` subscribes before any await) to catch "added then silently withdrawn" —
-the implicit-withdrawal class from `revise.rs`, the highest-risk algorithm in the project — on
-the next occurrence. A loss-free forced repro of the teardown/rebuild path passes
-(`torn_pair_rebuilds_its_direct_route_after_heal`), so the stall needs the loss×ordering
-interaction; treat any future red as evidence, not noise.
+`seeded_runs` seed 12 stalled in 2 of 12 fresh processes. Both endpoints of the 0↔2 pair showed
+`Established` neighbourhood arcs while their selected routes to each other stayed at indirect cost
+20 instead of direct cost 10. Ordered traces proved the sequence: the first bad-link retry added a
+fresh qspn arc, that arc failed inside the 500 ms debounce window, and `retry_removed_arc` returned
+without preserving a later retry. The physical link stayed up, so no subsequent `ArcAdded` supplied
+another wakeup.
+
+The retry now uses Tokio's monotonic clock, preserves the original debounce deadline, coalesces one
+trailing request per link in the steady-state loop, and re-arms after an `add_arc` error. Physical
+link removal and generation adoption discard stale requests. QSPN event subscriptions precede
+monitor startup, diagnostic collectors record and survive channel lag, and the focused regression
+covers both the original lost wakeup and recovery after an injected trailing `add_arc` failure.
+Final verification: 12 of 12 fresh seeded-sweep processes passed with the existing assertions and
+400 virtual-second convergence budget unchanged.

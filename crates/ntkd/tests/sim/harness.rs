@@ -390,7 +390,14 @@ impl ntk_qspn::ArcIdSource for SeededArcIdSource {
     }
 }
 
-pub async fn spawn_node(idx: u32, domains: &[&str], medium: &Arc<Medium>) -> SimNode {
+pub async fn spawn_node(
+    idx: u32,
+    domains: &[&str],
+    medium: &Arc<Medium>,
+) -> (
+    SimNode,
+    tokio::sync::broadcast::Receiver<ntk_qspn::QspnEvent>,
+) {
     let mut links = vec![LinkInfo {
         index: 1,
         name: "lo".into(),
@@ -474,6 +481,7 @@ pub async fn spawn_node(idx: u32, domains: &[&str], medium: &Arc<Medium>) -> Sim
     )
     .await
     .expect("lifecycle::run");
+    let qspn_events = started.running.generation.borrow().qspn.subscribe_events();
 
     // Same guarantee as tests/multi_node.rs: `run()`'s last step spawns
     // `run_steady_state`, which must subscribe to the neighborhood's broadcast
@@ -492,14 +500,17 @@ pub async fn spawn_node(idx: u32, domains: &[&str], medium: &Arc<Medium>) -> Sim
 
     medium.register_dispatcher(idx, started.dispatcher.clone());
 
-    SimNode {
-        tasks,
-        cancel,
-        kernel: routing_kernel,
-        neighborhood,
-        started,
-        idx: self_idx,
-    }
+    (
+        SimNode {
+            tasks,
+            cancel,
+            kernel: routing_kernel,
+            neighborhood,
+            started,
+            idx: self_idx,
+        },
+        qspn_events,
+    )
 }
 
 /// Polls a predicate until true or the *virtual* deadline passes.

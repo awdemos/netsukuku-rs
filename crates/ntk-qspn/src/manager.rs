@@ -767,6 +767,21 @@ async fn periodic_full_etp_loop(
     }
 }
 
+fn emit_event(events_tx: &broadcast::Sender<QspnEvent>, my_naddr: &Naddr, event: QspnEvent) {
+    let arc = match &event {
+        QspnEvent::ArcRemoved { arc, .. } | QspnEvent::GnodeSplitted { arc, .. } => Some(*arc),
+        _ => None,
+    };
+    tracing::debug!(
+        target: "ntk_qspn::events",
+        node = ?my_naddr,
+        arc = arc.map(ArcId::as_u32),
+        ?event,
+        "qspn event emitted"
+    );
+    let _ = events_tx.send(event);
+}
+
 impl Actor {
     async fn run(
         mut self,
@@ -821,7 +836,7 @@ impl Actor {
     }
 
     fn emit(&self, event: QspnEvent) {
-        let _ = self.events_tx.send(event);
+        emit_event(&self.events_tx, self.state.my_naddr(), event);
     }
 
     fn emit_all(&self, events: Vec<QspnEvent>) {
@@ -1001,6 +1016,7 @@ impl Actor {
         let interval = self.state.config().periodic_full_etp_interval;
         let cmd_tx = self.cmd_tx.clone();
         let events_tx = self.events_tx.clone();
+        let my_naddr = self.state.my_naddr().clone();
         let loop_cancel = cancel.clone();
         self.timers.spawn(async move {
             tokio::select! {
@@ -1010,7 +1026,7 @@ impl Actor {
             // qspn_bootstrap_complete (qspn.vala:206-219): create_net is
             // always bootstrap-complete, so this fires unconditionally,
             // shortly after the actor starts.
-            let _ = events_tx.send(QspnEvent::BootstrapComplete);
+            emit_event(&events_tx, &my_naddr, QspnEvent::BootstrapComplete);
             // on_bootstrap_complete starts the periodical-update loop
             // (qspn.vala:658-684).
             periodic_full_etp_loop(cmd_tx, interval, loop_cancel).await;
@@ -1845,13 +1861,14 @@ impl Actor {
         }
         let delay = self.state.config().presence_notified_delay;
         let events_tx = self.events_tx.clone();
+        let my_naddr = self.state.my_naddr().clone();
         let cmd_tx = self.cmd_tx.clone();
         self.timers.spawn(async move {
             // `closed()` (actor's receiver gone) keeps `timers.shutdown()` from
             // waiting out the delay — the event it would emit has no readers.
             tokio::select! {
                 () = tokio::time::sleep(delay) => {
-                    let _ = events_tx.send(QspnEvent::PresenceNotified);
+                    emit_event(&events_tx, &my_naddr, QspnEvent::PresenceNotified);
                 }
                 () = cmd_tx.closed() => {}
             }

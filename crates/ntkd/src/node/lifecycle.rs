@@ -222,7 +222,7 @@ use crate::node::adapters::{CoordinatorClientAdapter, NetworkInfo, QspnArcResolv
 use crate::node::dispatch::{Dispatcher, IdentityStack};
 use crate::node::kernel_handle::{KernelHandle, SendNetlink};
 use crate::node::peers::PeerLinks;
-use crate::node::registry::LinkRegistry;
+use crate::node::registry::{BadLinkRetryDecision, LinkId, LinkRegistry};
 use crate::node::services::{self, HookingProvenance, HookingRetarget, ProcessScope};
 use crate::node::stubs::{
     HookingStubFactoryAdapter, IdentityStubFactoryAdapter, QspnStubFactoryAdapter,
@@ -659,6 +659,17 @@ pub struct RunningNode<K> {
     /// Cancelled when the node can no longer route (the steady-state loop died or an actor
     /// panicked): the supervisor shuts the daemon down rather than leave it live-looking.
     pub fatal: CancellationToken,
+    #[cfg(any(test, feature = "test-util"))]
+    bad_link_retry_failures: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl<K> RunningNode<K> {
+    /// Fails one lifecycle bad-link `add_arc` attempt without stopping the QSPN actor.
+    pub fn fail_next_bad_link_add_arc(&self) {
+        self.bad_link_retry_failures
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// [`run`]'s full result: the running actors plus the inbound [`Dispatcher`] the caller binds
@@ -1071,6 +1082,8 @@ where
     let (generation_handles_tx, generation_handles_rx) = watch::channel(generation_handles);
     let hooking_events = generation.hooking.subscribe_events();
     let fatal = CancellationToken::new();
+    #[cfg(any(test, feature = "test-util"))]
+    let bad_link_retry_failures = Arc::new(std::sync::atomic::AtomicU64::new(0));
     tasks.spawn(run_steady_state(
         SteadyStateCtx {
             config_port: config.port(),
@@ -1084,6 +1097,8 @@ where
             hooking: generation.hooking.clone(),
             peers: generation.peers.clone(),
             registry: registry.clone(),
+            #[cfg(any(test, feature = "test-util"))]
+            bad_link_retry_failures: bad_link_retry_failures.clone(),
             links,
             dialer,
             net,
@@ -1122,6 +1137,8 @@ where
             kernel: routing_kernel,
             net: net_for_running,
             fatal,
+            #[cfg(any(test, feature = "test-util"))]
+            bad_link_retry_failures,
         },
         dispatcher,
     })
@@ -1167,6 +1184,8 @@ struct SteadyStateCtx<K> {
     /// see those call sites' own doc for why the boot-time flood alone is not enough.
     peers: ntk_peerservices::Handle,
     registry: Arc<LinkRegistry>,
+    #[cfg(any(test, feature = "test-util"))]
+    bad_link_retry_failures: Arc<std::sync::atomic::AtomicU64>,
     links: Arc<PeerLinks>,
     dialer: Arc<dyn Dialer>,
     net: Arc<NetworkInfo>,
@@ -1225,7 +1244,14 @@ async fn run_steady_state<K>(
     // replayed from the published snapshot (duplicates are no-ops, see `on_neighborhood_event`).
     resync_neighborhood(&ctx).await;
 
+    let mut pending_bad_link_retries = HashMap::new();
+    let mut bad_link_retry_timer = Box::pin(tokio::time::sleep(Duration::ZERO));
     loop {
+        pending_bad_link_retries.retain(|link, _| ctx.registry.entry(*link).is_some());
+        let next_bad_link_retry = next_bad_link_retry(&pending_bad_link_retries);
+        if let Some((_, retry_at)) = next_bad_link_retry {
+            bad_link_retry_timer.as_mut().reset(retry_at);
+        }
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
@@ -1244,9 +1270,16 @@ async fn run_steady_state<K>(
                     }
                 }
             }
+            () = &mut bad_link_retry_timer, if next_bad_link_retry.is_some() => {
+                if let Some((link, _)) = next_bad_link_retry
+                    && let Some(request) = pending_bad_link_retries.remove(&link)
+                {
+                    retry_and_coalesce(&ctx, request.arc, &mut pending_bad_link_retries).await;
+                }
+            }
             event = qspn_events.recv() => {
                 match event {
-                    Ok(ev) => on_qspn_event(&ctx, ev).await,
+                    Ok(ev) => on_qspn_event(&ctx, ev, &mut pending_bad_link_retries).await,
                     Err(broadcast::error::RecvError::Closed) => {
                         tracing::error!("qspn event channel closed");
                         break;
@@ -1259,6 +1292,7 @@ async fn run_steady_state<K>(
                     Ok(ev) => {
                         if let Some(new_qspn_events) = on_hooking_event(&mut ctx, &cancel, ev).await
                         {
+                            pending_bad_link_retries.clear();
                             qspn_events = new_qspn_events;
                         }
                     }
@@ -1466,39 +1500,173 @@ async fn reattach_known_arcs<K>(
 /// volume without a fixed attempt cap, since the coincidental-position-collision case this
 /// retry exists to recover from can legitimately need more attempts than any small count would
 /// allow, spread over the real tens-of-seconds this daemon's own merge negotiation budgets.
+/// An event refused inside a window leaves one coalesced trailing request for its link. The
+/// steady-state loop keeps the original deadline and latest `ArcId`, and owns the only timer.
+/// An `add_arc` error schedules another trailing request one full interval after that attempt.
 const BAD_LINK_RETRY_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
-async fn retry_removed_arc<K>(ctx: &SteadyStateCtx<K>, arc: ntk_qspn::ArcId)
+#[derive(Clone, Copy, Debug)]
+struct PendingBadLinkRetry {
+    link: LinkId,
+    arc: ntk_qspn::ArcId,
+    retry_at: tokio::time::Instant,
+}
+
+fn defer_bad_link_retry(
+    pending: &mut HashMap<LinkId, PendingBadLinkRetry>,
+    request: PendingBadLinkRetry,
+) {
+    if let Some(existing) = pending.get_mut(&request.link) {
+        existing.arc = request.arc;
+    } else {
+        pending.insert(request.link, request);
+    }
+}
+
+fn next_bad_link_retry(
+    pending: &HashMap<LinkId, PendingBadLinkRetry>,
+) -> Option<(LinkId, tokio::time::Instant)> {
+    pending
+        .values()
+        .map(|request| (request.link, request.retry_at))
+        .min_by_key(|(link, retry_at)| (*retry_at, *link))
+}
+
+async fn retry_and_coalesce<K>(
+    ctx: &SteadyStateCtx<K>,
+    arc: ntk_qspn::ArcId,
+    pending: &mut HashMap<LinkId, PendingBadLinkRetry>,
+) where
+    K: SendNetlink + 'static,
+{
+    let link = ctx.registry.link_of_qspn_arc(arc);
+    if let Some(request) = retry_removed_arc(ctx, arc).await {
+        defer_bad_link_retry(pending, request);
+    } else if let Some(link) = link {
+        pending.remove(&link);
+    }
+}
+
+async fn retry_removed_arc<K>(
+    ctx: &SteadyStateCtx<K>,
+    arc: ntk_qspn::ArcId,
+) -> Option<PendingBadLinkRetry>
 where
     K: SendNetlink + 'static,
 {
+    let node = ctx.qspn.my_naddr();
     let Some(link) = ctx.registry.link_of_qspn_arc(arc) else {
-        return;
+        tracing::debug!(
+            target: "ntkd::sim_trace",
+            ?node,
+            arc = arc.as_u32(),
+            outcome = "missing_link",
+            "retry_removed_arc early exit"
+        );
+        return None;
     };
-    if !ctx
+    if let BadLinkRetryDecision::RetryAt(retry_at) = ctx
         .registry
-        .should_retry_bad_link(link, BAD_LINK_RETRY_MIN_INTERVAL)
+        .bad_link_retry_decision(link, BAD_LINK_RETRY_MIN_INTERVAL)
     {
-        return;
+        tracing::debug!(
+            target: "ntkd::sim_trace",
+            ?node,
+            arc = arc.as_u32(),
+            link = link.0,
+            outcome = "debounce_refused",
+            debounce_refused = true,
+            ?retry_at,
+            "retry_removed_arc deferred"
+        );
+        return Some(PendingBadLinkRetry {
+            link,
+            arc,
+            retry_at,
+        });
     }
     let Some(entry) = ctx.registry.entry(link) else {
-        return;
+        tracing::debug!(
+            target: "ntkd::sim_trace",
+            ?node,
+            arc = arc.as_u32(),
+            link = link.0,
+            outcome = "missing_registry_entry",
+            "retry_removed_arc early exit"
+        );
+        return None;
     };
     let arcs = ctx.neighborhood.snapshot().borrow().clone();
     let Some(current) = arcs.iter().find(|a| a.neighbour_mac == entry.mac) else {
-        return;
+        tracing::debug!(
+            target: "ntkd::sim_trace",
+            ?node,
+            arc = arc.as_u32(),
+            link = link.0,
+            outcome = "missing_neighborhood_arc",
+            "retry_removed_arc early exit"
+        );
+        return None;
     };
     let Some(cost) = current.cost else {
-        return;
+        tracing::debug!(
+            target: "ntkd::sim_trace",
+            ?node,
+            arc = arc.as_u32(),
+            link = link.0,
+            outcome = "missing_cost",
+            "retry_removed_arc early exit"
+        );
+        return None;
     };
-    let new_arc = match ctx.qspn.add_arc(cost).await {
+    #[cfg(any(test, feature = "test-util"))]
+    let add_arc_result = if ctx
+        .bad_link_retry_failures
+        .compare_exchange(
+            1,
+            0,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_ok()
+    {
+        Err(ntk_qspn::QspnError::ActorGone)
+    } else {
+        ctx.qspn.add_arc(cost).await
+    };
+    #[cfg(not(any(test, feature = "test-util")))]
+    let add_arc_result = ctx.qspn.add_arc(cost).await;
+    let new_arc = match add_arc_result {
         Ok(new_arc) => new_arc,
         Err(err) => {
-            tracing::warn!(?link, %err, "qspn: retrying a bad-link arc failed");
-            return;
+            let retry_at = tokio::time::Instant::now() + BAD_LINK_RETRY_MIN_INTERVAL;
+            tracing::warn!(
+                target: "ntkd::sim_trace",
+                ?node,
+                arc = arc.as_u32(),
+                link = link.0,
+                %err,
+                outcome = "add_arc_failed",
+                ?retry_at,
+                "qspn: retrying a bad-link arc failed; scheduling another trailing retry"
+            );
+            return Some(PendingBadLinkRetry {
+                link,
+                arc,
+                retry_at,
+            });
         }
     };
-    tracing::debug!(?link, ?cost, "qspn: retried a bad-link arc, succeeded");
+    tracing::debug!(
+        target: "ntkd::sim_trace",
+        ?node,
+        arc = arc.as_u32(),
+        new_arc = new_arc.as_u32(),
+        link = link.0,
+        ?cost,
+        outcome = "success",
+        "qspn: retried a bad-link arc, succeeded"
+    );
     ctx.registry.set_qspn_arc(link, new_arc);
     if let Ok(via) = current.neighbour_nic_addr.parse() {
         ctx.route_installer.lock().await.set_arc_endpoint(
@@ -1507,6 +1675,7 @@ where
             Interface::name(&current.my_dev),
         );
     }
+    None
 }
 
 /// Combines a propagated `finish_enter`'s target — `entry_pos`, covering levels
@@ -2064,8 +2233,11 @@ where
     }
 }
 
-async fn on_qspn_event<K>(ctx: &SteadyStateCtx<K>, event: QspnEvent)
-where
+async fn on_qspn_event<K>(
+    ctx: &SteadyStateCtx<K>,
+    event: QspnEvent,
+    pending_bad_link_retries: &mut HashMap<LinkId, PendingBadLinkRetry>,
+) where
     K: SendNetlink + 'static,
 {
     match event {
@@ -2094,7 +2266,7 @@ where
         QspnEvent::ArcRemoved {
             arc,
             bad_link: true,
-        } => retry_removed_arc(ctx, arc).await,
+        } => retry_and_coalesce(ctx, arc, pending_bad_link_retries).await,
     }
 }
 
@@ -2458,5 +2630,47 @@ mod is_stale_finish_enter_replay_tests {
             &naddr([2, 0]),
             99
         ));
+    }
+}
+
+#[cfg(test)]
+mod bad_link_retry_tests {
+    use std::collections::HashMap;
+
+    use super::{PendingBadLinkRetry, defer_bad_link_retry, next_bad_link_retry};
+    use crate::node::registry::LinkId;
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn duplicates_keep_the_original_deadline_and_latest_arc() {
+        let link = LinkId(7);
+        let first = ntk_qspn::ArcId::from(11);
+        let latest = ntk_qspn::ArcId::from(12);
+        let retry_at = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut pending = HashMap::new();
+        defer_bad_link_retry(
+            &mut pending,
+            PendingBadLinkRetry {
+                link,
+                arc: first,
+                retry_at,
+            },
+        );
+
+        tokio::time::advance(std::time::Duration::from_millis(100)).await;
+        for _ in 0..2 {
+            defer_bad_link_retry(
+                &mut pending,
+                PendingBadLinkRetry {
+                    link,
+                    arc: latest,
+                    retry_at,
+                },
+            );
+        }
+
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[&link].arc, latest);
+        assert_eq!(pending[&link].retry_at, retry_at);
+        assert_eq!(next_bad_link_retry(&pending), Some((link, retry_at)));
     }
 }

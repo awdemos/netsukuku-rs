@@ -20,12 +20,16 @@ mod medium;
 #[path = "sim/prng.rs"]
 mod prng;
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use harness::{SimNode, spawn_node, wait_until};
 use medium::{LinkPolicy, Medium};
 use ntk_netlink::Operation;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
 
 const DOMAIN: &str = "eth0";
 // Past `PENDING_ARC_TTL` (180 s): under loss, a stuck `Discovered` arc only
@@ -33,6 +37,77 @@ const DOMAIN: &str = "eth0";
 // the mesh mid-recovery-stall rather than mid-convergence. Virtual time makes
 // the width cheap.
 const CONVERGE: Duration = Duration::from_secs(400);
+
+#[derive(Default)]
+struct TraceCapture(std::sync::Mutex<Vec<String>>);
+
+#[derive(Default)]
+struct TraceVisitor(String);
+
+impl Visit for TraceVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if !self.0.is_empty() {
+            self.0.push(' ');
+        }
+        write!(self.0, "{}={value:?}", field.name()).unwrap();
+    }
+}
+
+impl TraceCapture {
+    fn events(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl Subscriber for TraceCapture {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        matches!(metadata.target(), "ntkd::sim_trace" | "ntk_qspn::events")
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let mut visitor = TraceVisitor::default();
+        event.record(&mut visitor);
+        self.0.lock().unwrap().push(visitor.0);
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+}
+
+#[derive(Default)]
+struct ArcEventLog {
+    events: Vec<String>,
+    lagged: u64,
+}
+
+async fn collect_arc_events(
+    mut rx: tokio::sync::broadcast::Receiver<ntk_qspn::QspnEvent>,
+    log: Arc<std::sync::Mutex<ArcEventLog>>,
+) {
+    loop {
+        match rx.recv().await {
+            Ok(ev) => {
+                let text = format!("{ev:?}");
+                if text.contains("Arc") || text.contains("arc") {
+                    log.lock().unwrap().events.push(text);
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                log.lock().unwrap().lagged += missed;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
 
 /// Brings up `n` nodes on one shared domain with `policy` applied to every
 /// node's inbound deliveries, and waits for full convergence.
@@ -43,31 +118,34 @@ async fn mesh(n: u32, seed: u64, policy: LinkPolicy) -> Vec<SimNode> {
 /// [`mesh`], but hands the medium back so tests can pull the network out from
 /// under the running mesh — the input no real-time tier can express.
 async fn mesh_with(n: u32, seed: u64, policy: LinkPolicy) -> (Vec<SimNode>, Arc<Medium>) {
+    mesh_with_trace(n, seed, policy, None).await
+}
+
+async fn mesh_with_trace(
+    n: u32,
+    seed: u64,
+    policy: LinkPolicy,
+    trace: Option<&TraceCapture>,
+) -> (Vec<SimNode>, Arc<Medium>) {
     let medium = Arc::new(Medium::new(seed));
     for idx in 0..n {
         medium.set_policy(idx as u8, policy.clone());
     }
     let mut nodes = Vec::with_capacity(n as usize);
+    let mut qspn_event_receivers = Vec::with_capacity(n as usize);
     for idx in 0..n {
-        nodes.push(spawn_node(idx, &[DOMAIN], &medium).await);
+        let (node, qspn_events) = spawn_node(idx, &[DOMAIN], &medium).await;
+        nodes.push(node);
+        qspn_event_receivers.push(qspn_events);
     }
     // Capture the qspn arc lifecycle per node — the failure dump below needs
     // to distinguish "never added" from "added then silently withdrawn".
-    // Subscribe synchronously, before any await, or early events are missed.
-    let arc_events: Vec<Arc<std::sync::Mutex<Vec<String>>>> = nodes
-        .iter()
-        .map(|node| {
-            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let log2 = log.clone();
-            let mut rx = node.qspn().subscribe_events();
-            tokio::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
-                    let text = format!("{ev:?}");
-                    if text.contains("Arc") || text.contains("arc") {
-                        log2.lock().unwrap().push(text);
-                    }
-                }
-            });
+    // Receivers are obtained by `spawn_node` before monitoring starts.
+    let arc_events: Vec<Arc<std::sync::Mutex<ArcEventLog>>> = qspn_event_receivers
+        .into_iter()
+        .map(|rx| {
+            let log = Arc::new(std::sync::Mutex::new(ArcEventLog::default()));
+            tokio::spawn(collect_arc_events(rx, log.clone()));
             log
         })
         .collect();
@@ -103,18 +181,19 @@ async fn mesh_with(n: u32, seed: u64, policy: LinkPolicy) -> (Vec<SimNode>, Arc<
             )
         })
         .collect();
-    let event_dump: Vec<(u32, Vec<String>)> = nodes
+    let event_dump: Vec<(u32, u64, Vec<String>)> = nodes
         .iter()
         .zip(&arc_events)
         .map(|(node, log)| {
             let guard = log.lock().unwrap();
-            let tail = &guard[guard.len().saturating_sub(14)..];
-            (node.idx as u32, tail.to_vec())
+            let tail = &guard.events[guard.events.len().saturating_sub(14)..];
+            (node.idx as u32, guard.lagged, tail.to_vec())
         })
         .collect();
+    let trace_dump = trace.map(TraceCapture::events);
     assert!(
         converged,
-        "mesh of {n} never converged (seed {seed}); costs: {cost_dump:?}; arc events: {event_dump:?}; arc states: {:?}",
+        "mesh of {n} never converged (seed {seed}); costs: {cost_dump:?}; arc events: {event_dump:?}; arc states: {:?}; ordered trace: {trace_dump:?}",
         nodes
             .iter()
             .map(|node| {
@@ -183,6 +262,40 @@ const CAPABILITY_PROBE_TABLE: u32 = 0xFFFF_FFF0;
 
 /// Per-node cost vectors, for convergence-failure diagnostics.
 type CostDump = Vec<(u32, Vec<(u32, Option<ntk_common::Cost>)>)>;
+
+#[tokio::test(flavor = "current_thread")]
+async fn arc_event_collector_records_lagged_and_keeps_collecting() {
+    let (tx, rx) = tokio::sync::broadcast::channel(2);
+    let log = Arc::new(std::sync::Mutex::new(ArcEventLog::default()));
+    let collector = tokio::spawn(collect_arc_events(rx, log.clone()));
+
+    for arc in 1..=4 {
+        tx.send(ntk_qspn::QspnEvent::ArcRemoved {
+            arc: ntk_qspn::ArcId::from(arc),
+            bad_link: true,
+        })
+        .unwrap();
+    }
+    drop(tx);
+    collector.await.unwrap();
+
+    let log = log.lock().unwrap();
+    assert_eq!(log.lagged, 2);
+    assert_eq!(
+        log.events,
+        (3..=4)
+            .map(|arc| {
+                format!(
+                    "{:?}",
+                    ntk_qspn::QspnEvent::ArcRemoved {
+                        arc: ntk_qspn::ArcId::from(arc),
+                        bad_link: true,
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+    );
+}
 
 // ---------------------------------------------------------------------------------------------
 // Increment 1 — parity: the simulation harness reproduces what the real-time
@@ -387,6 +500,8 @@ fn seeded_runs_hold_the_invariants() {
 }
 
 async fn seeded_scenario(seed: u64) {
+    let trace = Arc::new(TraceCapture::default());
+    let _guard = tracing::subscriber::set_default(trace.clone());
     // Policy parameters derived from the seed — a spread of link personalities,
     // not a fixed one repeated.
     let mut rng = prng::Prng::new(seed.wrapping_mul(0x5DEE_CE66).wrapping_add(1));
@@ -397,8 +512,8 @@ async fn seeded_scenario(seed: u64) {
         dup_permille: rng.below(20) as u16,
         call_timeout_ms: 60 + rng.below(60),
     };
-    let nodes = mesh(3, seed, policy).await;
-    let context = &format!("seed {seed}");
+    let nodes = mesh_with_trace(3, seed, policy, Some(&trace)).await.0;
+    let context = &format!("seed {seed}; ordered trace: {:?}", trace.events());
     invariants::assert_all_arcs_established(&nodes, context);
     invariants::assert_loop_free(&nodes, context);
     invariants::assert_no_duplicate_arcs(&nodes, context);
@@ -447,5 +562,253 @@ async fn torn_pair_rebuilds_its_direct_route_after_heal() {
         "direct cost must return after the link heals; costs now: 0->2={:?} 2->0={:?}",
         direct(0, 2),
         direct(2, 0)
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn debounced_bad_link_failure_recovers_after_trailing_add_error() {
+    let trace = Arc::new(TraceCapture::default());
+    let _guard = tracing::subscriber::set_default(trace.clone());
+    let medium = Arc::new(Medium::new(12));
+    for idx in 0..2 {
+        medium.set_policy(idx, LinkPolicy::default());
+    }
+    let (node0, mut qspn_events) = spawn_node(0, &[DOMAIN], &medium).await;
+    let (node1, _) = spawn_node(1, &[DOMAIN], &medium).await;
+    let nodes = vec![node0, node1];
+    let converged = wait_until(
+        || {
+            nodes.iter().all(|node| {
+                node.neighborhood
+                    .snapshot()
+                    .borrow()
+                    .iter()
+                    .filter(|arc| arc.state == ntk_neighborhood::ArcState::Established)
+                    .count()
+                    == 1
+            }) && invariants::fully_converged(&nodes)
+        },
+        CONVERGE,
+    )
+    .await;
+    assert!(converged, "the clean two-node mesh must converge first");
+
+    // Close qspn's independent 250 ms gather-debounce window so arc_changed
+    // below starts its failing gather immediately.
+    tokio::time::advance(Duration::from_millis(300)).await;
+    let current = nodes[0].qspn().current_arcs().await.unwrap();
+    let [first] = current.as_slice() else {
+        panic!("expected one initial qspn arc, got {current:?}");
+    };
+    let first = *first;
+    let link = nodes[0]
+        .started
+        .running
+        .registry
+        .all()
+        .first()
+        .expect("the physical link must be registered")
+        .id;
+
+    for idx in 0..2 {
+        medium.set_policy(
+            idx,
+            LinkPolicy {
+                call_timeout_ms: 40,
+                ..Default::default()
+            },
+        );
+    }
+    medium.blackhole(1, 5_000);
+    nodes[0]
+        .qspn()
+        .arc_changed(first, ntk_common::Cost::Finite(10))
+        .await
+        .unwrap();
+    let first_removed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match qspn_events.recv().await {
+                Ok(ntk_qspn::QspnEvent::ArcRemoved {
+                    arc,
+                    bad_link: true,
+                }) => {
+                    break (arc, tokio::time::Instant::now());
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("qspn event stream closed before the first bad-link removal")
+                }
+            }
+        }
+    })
+    .await
+    .expect("the original bad-link removal must arrive inside the fixture budget");
+    assert_eq!(first_removed.0, first, "the original arc must fail first");
+
+    // Let the immediate retry start its fetch under the blackhole, then heal. That
+    // in-flight fetch still times out, while the next Neighborhood NOP succeeds.
+    let retry_started = wait_until(
+        || {
+            nodes[0]
+                .started
+                .running
+                .registry
+                .all()
+                .first()
+                .and_then(|entry| entry.qspn_arc)
+                .is_some_and(|arc| arc != first)
+        },
+        Duration::from_secs(1),
+    )
+    .await;
+    assert!(
+        retry_started,
+        "the first bad-link event must retry immediately"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    medium.blackhole(1, 0);
+
+    let second_removed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match qspn_events.recv().await {
+                Ok(ntk_qspn::QspnEvent::ArcRemoved {
+                    arc,
+                    bad_link: true,
+                }) => {
+                    break (arc, tokio::time::Instant::now());
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("qspn event stream closed before the second bad-link removal")
+                }
+            }
+        }
+    })
+    .await
+    .expect("the retry's bad-link removal must arrive inside the fixture budget");
+    let removed = [first_removed, second_removed];
+    assert_ne!(
+        removed[1].0, first,
+        "the immediate retry must use a new arc"
+    );
+    let retry_at = removed[0].1 + Duration::from_millis(500);
+    assert!(
+        removed[1].1 < retry_at,
+        "the second failure must exercise the debounce window: {removed:?}"
+    );
+    let second = removed[1].0.as_u32();
+    assert!(
+        nodes[0]
+            .neighborhood
+            .snapshot()
+            .borrow()
+            .iter()
+            .any(|arc| arc.state == ntk_neighborhood::ArcState::Established),
+        "the physical link must survive the two qspn failures"
+    );
+
+    assert!(nodes[0].qspn().current_arcs().await.unwrap().is_empty());
+    nodes[0].started.running.fail_next_bad_link_add_arc();
+
+    let remaining = retry_at.saturating_duration_since(tokio::time::Instant::now());
+    assert!(remaining >= Duration::from_millis(1));
+    tokio::time::advance(remaining - Duration::from_millis(1)).await;
+    assert!(
+        nodes[0].qspn().current_arcs().await.unwrap().is_empty(),
+        "the trailing retry must not run before the original deadline"
+    );
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let trailing_failed = wait_until(
+        || {
+            trace.events().iter().any(|event| {
+                event.contains("outcome=\"add_arc_failed\"")
+                    && event.contains(&format!("arc={second}"))
+            })
+        },
+        Duration::from_secs(1),
+    )
+    .await;
+    assert!(
+        trailing_failed,
+        "the first trailing attempt must hit the injected add_arc error: {:?}",
+        trace.events()
+    );
+    assert!(nodes[0].qspn().current_arcs().await.unwrap().is_empty());
+
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let retried = wait_until(
+        || {
+            nodes[0]
+                .started
+                .running
+                .registry
+                .all()
+                .first()
+                .and_then(|entry| entry.qspn_arc)
+                .is_some_and(|arc| arc != removed[1].0)
+        },
+        Duration::from_secs(1),
+    )
+    .await;
+    assert!(
+        retried,
+        "a later trailing attempt must recover from the add_arc error"
+    );
+    let trailing_entry = nodes[0]
+        .started
+        .running
+        .registry
+        .all()
+        .first()
+        .cloned()
+        .expect("the trailing retry must retain the physical registry entry");
+    let third = trailing_entry
+        .qspn_arc
+        .expect("the trailing retry must register its arc");
+    assert_eq!(
+        trailing_entry.id, link,
+        "recovery must use the original physical link, not teardown and rediscovery"
+    );
+    assert_ne!(third, first);
+    assert_ne!(third, removed[1].0);
+    assert_eq!(nodes[0].qspn().current_arcs().await.unwrap(), vec![third]);
+
+    let rebuilt = wait_until(
+        || harness::cost_at(&nodes[0].qspn().snapshot(), 1) == Some(ntk_common::Cost::Finite(10)),
+        Duration::from_secs(1),
+    )
+    .await;
+    assert!(rebuilt, "the trailing arc must restore the direct route");
+    tokio::time::advance(Duration::from_millis(500)).await;
+    assert_eq!(
+        nodes[0].qspn().current_arcs().await.unwrap(),
+        vec![third],
+        "the healed link must not grow duplicate arcs or further retries"
+    );
+
+    let third_raw = third.as_u32();
+    let successful_trailing_retries = trace
+        .events()
+        .iter()
+        .filter(|event| {
+            event.contains("outcome=\"success\"")
+                && event.contains(&format!("arc={second}"))
+                && event.contains(&format!("new_arc={third_raw}"))
+        })
+        .count();
+    assert_eq!(
+        successful_trailing_retries,
+        1,
+        "the quiet window must contain exactly one successful trailing retry for {second}->{third_raw}: {:?}",
+        trace.events()
+    );
+    assert!(
+        trace.events().iter().any(|event| {
+            event.contains("outcome=\"debounce_refused\"")
+                && event.contains(&format!("arc={second}"))
+        }),
+        "the second removal must reach retry_removed_arc during debounce: {:?}",
+        trace.events()
     );
 }

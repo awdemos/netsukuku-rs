@@ -138,6 +138,12 @@ pub struct LinkEntry {
     pub qspn_arc: Option<ntk_qspn::ArcId>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BadLinkRetryDecision {
+    RetryNow,
+    RetryAt(tokio::time::Instant),
+}
+
 /// Single-owner map from a neighborhood arc's stable key (`neighbour_mac`) to the canonical
 /// [`LinkId`] the rest of the daemon uses, plus the reverse lookups each adapter needs.
 ///
@@ -162,7 +168,7 @@ pub struct LinkRegistry {
     /// more attempts than any small count would allow, spread over the real tens-of-seconds
     /// this daemon's own merge negotiation already budgets — throttling by elapsed time bounds
     /// CPU/log volume without ever giving up while the underlying link might still recover.
-    bad_link_last_retry: Mutex<HashMap<LinkId, std::time::Instant>>,
+    bad_link_last_retry: Mutex<HashMap<LinkId, tokio::time::Instant>>,
 }
 
 impl LinkRegistry {
@@ -335,16 +341,26 @@ impl LinkRegistry {
     /// records `now`) only if `min_interval` has elapsed since this link's last retry, or it
     /// has never retried before.
     pub fn should_retry_bad_link(&self, link: LinkId, min_interval: std::time::Duration) -> bool {
+        self.bad_link_retry_decision(link, min_interval) == BadLinkRetryDecision::RetryNow
+    }
+
+    pub(crate) fn bad_link_retry_decision(
+        &self,
+        link: LinkId,
+        min_interval: std::time::Duration,
+    ) -> BadLinkRetryDecision {
         let mut last = self
             .bad_link_last_retry
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let now = std::time::Instant::now();
+        let now = tokio::time::Instant::now();
         match last.get(&link) {
-            Some(prev) if now.duration_since(*prev) < min_interval => false,
+            Some(prev) if now.duration_since(*prev) < min_interval => {
+                BadLinkRetryDecision::RetryAt(*prev + min_interval)
+            }
             _ => {
                 last.insert(link, now);
-                true
+                BadLinkRetryDecision::RetryNow
             }
         }
     }
@@ -354,8 +370,21 @@ impl LinkRegistry {
 mod tests {
     use std::sync::Arc;
 
-    use super::{LinkRegistry, encode_caller_id};
+    use super::{LinkId, LinkRegistry, encode_caller_id};
     use ntk_neighborhood::NodeId;
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn bad_link_retry_debounce_follows_the_paused_tokio_clock() {
+        let registry = LinkRegistry::new();
+        let link = LinkId(0);
+        let min_interval = std::time::Duration::from_millis(500);
+
+        assert!(registry.should_retry_bad_link(link, min_interval));
+        tokio::time::advance(std::time::Duration::from_millis(499)).await;
+        assert!(!registry.should_retry_bad_link(link, min_interval));
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        assert!(registry.should_retry_bad_link(link, min_interval));
+    }
 
     /// `set_qspn_arc` and `link_for_neighbour` used to lock `by_id`/`by_mac` in opposite
     /// orders; hammering both from two threads must finish instead of deadlocking.
