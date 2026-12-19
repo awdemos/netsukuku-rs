@@ -350,7 +350,7 @@ pub struct SequenceGuard {
 
 impl SequenceGuard {
     /// A guard capped at [`DEFAULT_MAX_SIGNERS`] distinct signers, strict
-    /// monotonicity (no reorder tolerance — see [`with_reorder_window`]).
+    /// monotonicity (no reorder tolerance — see [`Self::with_reorder_window`]).
     #[must_use]
     pub fn new() -> Self {
         Self::with_capacity(DEFAULT_MAX_SIGNERS)
@@ -372,7 +372,7 @@ impl SequenceGuard {
     /// to pass as legitimate reordering instead of replays (see
     /// [`DEFAULT_REORDER_WINDOW_US`] for why and what it trades). A verbatim
     /// replay of the latest sequence is still rejected; `0` is strict
-    /// monotonicity, identical to [`new`].
+    /// monotonicity, identical to [`Self::new`].
     #[must_use]
     pub fn with_reorder_window(mut self, window_us: u64) -> Self {
         self.reorder_window = window_us;
@@ -397,7 +397,7 @@ impl SequenceGuard {
     /// byte-for-byte replay of the most recently accepted sequence is
     /// rejected exactly like an older one.
     ///
-    /// With a reorder window ([`with_reorder_window`]) the rule widens to:
+    /// With a reorder window ([`Self::with_reorder_window`]) the rule widens to:
     /// reject `sequence <= last_seen` unless it is at least one below the
     /// high-water *and* within `window_us` of it — a legitimate reorder —
     /// while a verbatim replay of the latest sequence stays rejected (it is

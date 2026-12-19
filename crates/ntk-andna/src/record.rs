@@ -102,7 +102,7 @@ pub struct RegisterRequest {
 
 impl RegisterRequest {
     /// Builds and signs a request with `signing_key`. The resulting [`RegisterRequest::verify`]
-    /// always succeeds against the corresponding [`SigningKey::verifying_key`].
+    /// always succeeds against the corresponding [`ed25519_dalek::SigningKey::verifying_key`].
     ///
     /// # Errors
     /// [`Error::ReservedServiceZero`] if `snsd_records` contains an explicit `service == 0`

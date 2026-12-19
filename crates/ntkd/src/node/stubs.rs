@@ -91,7 +91,7 @@ pub struct NeighborhoodStubFactoryAdapter {
     pub links: Arc<PeerLinks>,
     pub registry: Arc<LinkRegistry>,
     /// This node's Noise identity when transport encryption is enabled; handed
-    /// to every [`LazyLinkClient`] so a pinned arc dials with a handshake
+    /// to every `LazyLinkClient` so a pinned arc dials with a handshake
     /// instead of plaintext. `None` keeps all dials plaintext.
     pub noise: Option<Arc<ntk_rpc::NoiseIdentity>>,
 }
