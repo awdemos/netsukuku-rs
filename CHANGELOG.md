@@ -20,6 +20,21 @@ released in lockstep, so they always share a version even when only some of them
 
 ### Fixed
 
+- **ANDNA registrations stopped replicating at the first routing failure**:
+  `Handle::replicate` (peerservices) broke out of the replica loop on the first
+  `ContactPeerError`, mirroring upstream's `next_replica` abort-on-first-error
+  (`databases.vala:281-286`). On a freshly restarted mesh, participant maps converge
+  asynchronously, so a registration issued inside that window landed on the single
+  first-elected replica; with ANDNA records having no anti-entropy repair, cross-node
+  resolves stayed empty until someone re-registered (observed live: register 1 min
+  after a 4-node mesh restart, resolve empty 10 min later on converged maps).
+  `replicate` now retries a failed attempt after a 500 ms backoff floor for up to
+  a 3 s zero-progress grace window (reset on each new replica) within the existing
+  overall deadline, so transient convergence gaps heal without hot-looping or
+  stalling normal registrations on meshes with fewer than `q` nodes. `ntk-andna`
+  also logs a `warn` when a registration replicated to fewer nodes than
+  `replication_factor`, so reduced failover redundancy is visible instead of silent.
+
 - **The coordinator dropped in-flight work at teardown** — `Manager::run`'s `select!`
   let the cancel arm win against a command already sent but not yet received, so a
   `spawn_background` propagation scheduled microseconds before cancel vanished with its
