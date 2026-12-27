@@ -66,6 +66,11 @@ use futures::TryStreamExt;
 struct NodeSpec {
     index: usize,
     dev: String,
+    /// Temporary link name in the coordinator namespace before the veth end moves into the
+    /// node's fresh namespace. Never `eth{index}`: in host mode a physical `eth0` NIC already
+    /// exists in that namespace, which makes `create_veth("eth0", ...)` fail or risk matching
+    /// the host NIC by name before the move.
+    tmp_dev: String,
     port: u16,
     config_path: PathBuf,
     socket_path: PathBuf,
@@ -328,6 +333,28 @@ async fn move_to_ns(handle: &rtnetlink::Handle, name: &str, fd: RawFd) -> Result
     Ok(())
 }
 
+/// Rename `name` to `new_name` inside the calling thread's network namespace.
+async fn rename_link(handle: &rtnetlink::Handle, name: &str, new_name: &str) -> Result<()> {
+    let index = link_index(handle, name).await?;
+    handle
+        .link()
+        .change(
+            rtnetlink::LinkUnspec::new_with_index(index)
+                .name(new_name.to_owned())
+                .build(),
+        )
+        .execute()
+        .await
+        .with_context(|| format!("renaming link {name:?} to {new_name:?}"))?;
+    Ok(())
+}
+
+/// Coordinator-side temporary veth name and root-side veth name for node `index`.
+/// Distinct from each other and from `eth{index}` / `lo`, and under the 15-byte name cap.
+fn coord_veth_names(index: usize) -> (String, String) {
+    (format!("nvh{index}"), format!("mp{index}"))
+}
+
 /// Brings `lo` and every device in `devs` up, over a rtnetlink connection scoped to the calling
 /// (already-unshared) thread's namespace. A fresh namespace starts with only a down `lo`, and the
 /// neighborhood refuses a down interface.
@@ -401,6 +428,14 @@ where
 /// One node's whole life inside its namespace: bring its devices up, then hand over to the real
 /// daemon, which runs until the process is signalled.
 async fn node_body(spec: NodeSpec, log_level: String) -> Result<()> {
+    {
+        let (connection, handle, _) =
+            rtnetlink::new_connection().context("rtnetlink connection for link rename")?;
+        let driver = tokio::spawn(connection);
+        let rename_res = rename_link(&handle, &spec.tmp_dev, &spec.dev).await;
+        driver.abort();
+        rename_res?;
+    }
     bring_up_devs(&["lo", &spec.dev]).await?;
     ntkd::node::supervisor::run(
         spec.config_path,
@@ -545,6 +580,7 @@ async fn main() -> Result<()> {
         .map(|i| NodeSpec {
             index: i,
             dev: format!("eth{i}"),
+            tmp_dev: coord_veth_names(i).0,
             port: args.port_base,
             config_path: args.state_dir.join(format!("node{i}.toml")),
             socket_path: args.state_dir.join(format!("node{i}.sock")),
@@ -575,6 +611,11 @@ async fn main() -> Result<()> {
     let _connection_driver = tokio::spawn(connection);
     // Host mode outlives a single run (systemd `Restart=always`, plain re-runs both land here):
     // clear whatever a previous run may have left in this namespace before creating ours.
+    for i in 0..specs.len() {
+        let (tmp_dev, root_port) = coord_veth_names(i);
+        delete_link_if_exists(&handle, &tmp_dev).await;
+        delete_link_if_exists(&handle, &root_port).await;
+    }
     delete_link_if_exists(&handle, &args.vxlan_name).await;
     delete_link_if_exists(&handle, &args.bridge).await;
     let bridge_index = create_bridge(&handle, &args.bridge).await?;
@@ -590,13 +631,13 @@ async fn main() -> Result<()> {
         .await?;
         attach_to_bridge(&handle, &args.vxlan_name, bridge_index).await?;
     }
-    for (i, spec) in specs.iter().enumerate() {
+    for (i, &fd) in fds.iter().enumerate() {
         // Root-side end: short and unique per node, independent of the (operator-chosen, possibly
         // long) bridge name, so it can never overrun the 15-character interface-name cap.
-        let root_port = format!("mp{i}");
-        create_veth(&handle, &spec.dev, &root_port).await?;
+        let (tmp_dev, root_port) = coord_veth_names(i);
+        create_veth(&handle, &tmp_dev, &root_port).await?;
         attach_to_bridge(&handle, &root_port, bridge_index).await?;
-        move_to_ns(&handle, &spec.dev, fds[i]).await?;
+        move_to_ns(&handle, &tmp_dev, fd).await?;
     }
     // Release every node to start composing now that its link is in place.
     for release in releases {
@@ -645,6 +686,16 @@ async fn main() -> Result<()> {
     }
     println!("\nCtrl-C to tear the whole mesh down (every namespace is reclaimed by the kernel).");
 
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .context("installing SIGTERM handler")?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res.context("waiting for ctrl-c")?,
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
     tokio::signal::ctrl_c()
         .await
         .context("waiting for ctrl-c")?;
@@ -654,5 +705,31 @@ async fn main() -> Result<()> {
     // the kernel reclaims everything regardless and these are no-ops.
     delete_link_if_exists(&handle, &args.vxlan_name).await;
     delete_link_if_exists(&handle, &args.bridge).await;
+    for i in 0..specs.len() {
+        let (tmp_dev, root_port) = coord_veth_names(i);
+        delete_link_if_exists(&handle, &tmp_dev).await;
+        delete_link_if_exists(&handle, &root_port).await;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coord_veth_names_never_collide_with_host_nics_or_each_other() {
+        let mut seen = std::collections::HashSet::new();
+        for i in [0_usize, 1, 2, 15, 99, 9999] {
+            let (tmp, root) = coord_veth_names(i);
+            assert_ne!(tmp, format!("eth{i}"));
+            assert_ne!(tmp, root);
+            assert_ne!(tmp, "lo");
+            assert_ne!(root, "lo");
+            assert!(tmp.len() <= 15, "tmp veth name too long: {tmp}");
+            assert!(root.len() <= 15, "root veth name too long: {root}");
+            assert!(seen.insert(tmp));
+            assert!(seen.insert(root));
+        }
+    }
 }

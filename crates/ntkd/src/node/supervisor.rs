@@ -338,6 +338,9 @@ pub async fn andna_register(socket: PathBuf, hostname: String) -> anyhow::Result
 /// hostname or a resolution failure).
 pub async fn andna_resolve(socket: PathBuf, hostname: String) -> anyhow::Result<()> {
     let reply = status::resolve_hostname(&socket, &hostname).await?;
+    if reply.addresses.is_empty() {
+        anyhow::bail!("andna-resolve: no addresses resolved for {hostname}");
+    }
     println!("hostname: {}", reply.hostname);
     println!("addresses:");
     for entry in &reply.addresses {
