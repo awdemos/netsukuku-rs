@@ -20,6 +20,14 @@ released in lockstep, so they always share a version even when only some of them
 
 ### Fixed
 
+- **Multi-level `replicate` excluded every node after a local first replica**: when replica #1
+  answered locally, `replicate` set `exclude_my_gnode = Some(levels - 1)`, which fed
+  `all_gnodes_up_to_lvl` a non-zero level and produced every level-0 sibling coordinate in
+  addition to self. `approximate` then found no remaining candidates and returned
+  `NoParticipants` (`collected = 1`), so ANDNA names whose hash target elected the local node
+  replicated nowhere else and resolved empty from peers that did not hold them. Now passes
+  `Some(0)` to exclude only our own level-0 position, with a 4-level regression test.
+
 - **`NoiseStream` stranded coalesced transport frames and rejected large writes**
   (`crates/ntk-rpc/src/noise.rs`): `poll_read` only called `pump()` after a fresh socket
   read, so when TCP coalesced two or more encrypted frames into one read, every frame

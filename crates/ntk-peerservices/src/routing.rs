@@ -503,7 +503,10 @@ impl Handle {
                     let self_positions = respondant.positions().is_empty()
                         || respondant.positions() == my_pos.as_slice();
                     if self_positions {
-                        exclude_my_gnode = Some(self.topology().levels().saturating_sub(1));
+                        // Self is a level-0 position. `all_gnodes_up_to_lvl` with `lvl > 0`
+                        // enumerates every level-0 sibling position as well, so passing
+                        // `levels - 1` here excluded the entire group rather than only us.
+                        exclude_my_gnode = Some(0);
                     }
                     exclude_tuple_list.push(tuple_node_to_tuple_gnode(&respondant));
                     replicas.push((response, respondant));
@@ -1666,6 +1669,60 @@ mod bound_tests {
             "the remaining replicas must be remote respondents"
         );
 
+        cancel.cancel();
+        manager_task.await.unwrap();
+    }
+
+    /// Regression: on a multi-level topology, excluding self after the first replica answered
+    /// locally must exclude ONLY our own level-0 slot, never sibling positions in the group.
+    /// `all_gnodes_up_to_lvl` with `levels - 1` returned every level-0 position, starving
+    /// `approximate` of all remaining candidates (`NoParticipants`) and stranding ANDNA
+    /// records on whichever node happened to match the hash target locally.
+    #[tokio::test(start_paused = true)]
+    async fn replicate_escapes_self_in_multi_level_topology() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let topology = Topology::new([8, 2, 2, 2]).unwrap();
+        let stub = Arc::new(RemoteMarkerStub {
+            handle: std::sync::OnceLock::new(),
+            topology: topology.clone(),
+            calls: calls.clone(),
+        });
+        let env: Arc<dyn RoutingEnv> = Arc::new(MarkerGatewayEnv { stub: stub.clone() });
+        let my_pos = Naddr::new(topology.clone(), vec![2, 0, 0, 0]).unwrap();
+        let my_positions = my_pos.positions().to_vec();
+        let (manager, handle) = Manager::new(
+            topology.clone(),
+            my_pos,
+            env,
+            Config::default(),
+            topology.levels(),
+        );
+        stub.handle
+            .set(handle.clone())
+            .expect("set once, before use");
+        let cancel = CancellationToken::new();
+        let manager_task = tokio::spawn(manager.run(cancel.child_token()));
+
+        let p_id = ServiceId::new(1);
+        handle.register(Arc::new(MandatoryEcho { id: p_id })).await;
+
+        let target = TupleNode::new(topology.clone(), vec![2, 0, 0, 0]).unwrap();
+        let request = TypedValue::new("test.echo", b"local".to_vec());
+        let q = 6;
+        let replicas = handle
+            .replicate(p_id, target, request, Duration::from_millis(500), q)
+            .await;
+
+        assert_eq!(
+            replicas.len(),
+            q as usize,
+            "self plus five remote replicas must fill q"
+        );
+        assert!(
+            replicas[1..]
+                .iter()
+                .all(|(_, r)| r.positions() != my_positions.as_slice())
+        );
         cancel.cancel();
         manager_task.await.unwrap();
     }
