@@ -628,6 +628,25 @@ fn first_hop_link(
         .and_then(|p| registry.link_of_qspn_arc(p.arc))
 }
 
+/// Resolves the direct one-hop link to node `hc` itself for point-to-point callbacks, ignoring
+/// multi-hop paths whose first hop is a different relay neighbor.
+fn direct_hop_link(
+    snapshot: &RouteSnapshot,
+    registry: &LinkRegistry,
+    hc: HCoord,
+) -> Option<LinkId> {
+    let entry = snapshot
+        .levels
+        .get(hc.level)?
+        .iter()
+        .find(|e| e.destination == hc)?;
+    entry
+        .paths
+        .iter()
+        .find(|p| p.hops.len() == 1 && p.hops[0].coord == hc)
+        .and_then(|p| registry.link_of_qspn_arc(p.arc))
+}
+
 // ---------------------------------------------------------------------------
 // ntk_hooking::QspnView
 // ---------------------------------------------------------------------------
@@ -2098,11 +2117,26 @@ impl RoutingEnv for RoutingEnvAdapter {
     /// [`crate::node::adapters`]'s own already-proven-correct test-only twin,
     /// `ntk-andna/tests/multi_node.rs`'s `FakeEnv::dial`, does the identical
     /// `n.positions() ++ my_full()[n.top()..]` widening.
+    /// Unlike [`Self::gateway`] (which feeds hop-by-hop `PeersForwardPeerMessage` forwarding),
+    /// `dial` produces callbacks (`get_request`, `set_response`, `set_failure`, ...) that run
+    /// against the **receiving node's own** PeerServices `waiting` map and are never forwarded.
+    /// They must therefore terminate on the target node's own RPC server, never on a
+    /// first-hop relay neighbor. `first_hop_link` returned the first arc of `paths[0]`, which
+    /// on multi-hop preferred paths is a relay's link: callbacks then hit the relay's own
+    /// `waiting` map and failed with `UnknownMessage` (`get_request`) or were silently dropped
+    /// (`set_response`). Only a direct one-hop path to `hc` is used here; without one (or
+    /// without its live client) `dial` returns `None` rather than misaddressing the callback.
     fn dial(&self, n: &TupleNode) -> Option<Arc<dyn PeersStub>> {
         let my_naddr = self.qspn.my_naddr();
         let target = dial_target(my_naddr, n)?;
         let hc = my_naddr.hcoord(&target).ok()??;
-        self.stub_toward(hc, None)
+        let snapshot = self.qspn.snapshot();
+        let link = direct_hop_link(&snapshot, &self.registry, hc)?;
+        let client = self.links.get(link)?;
+        Some(Arc::new(ntk_peerservices::RpcPeersStub::new(
+            client,
+            my_naddr.topology().clone(),
+        )))
     }
 
     fn nodes_in_my_group(&self, level: usize) -> usize {
@@ -3045,5 +3079,73 @@ mod eldership_cache_tests {
             "a full refresh evicts every stale entry"
         );
         cancel.cancel();
+    }
+}
+
+#[cfg(test)]
+mod direct_dial_link_tests {
+    use super::*;
+    use ntk_common::Cost;
+    use ntk_qspn::{ArcId, Hop, RouteEntry, RoutePath};
+
+    fn route_path(arc: u32, hops: Vec<HCoord>, cost: u64) -> RoutePath {
+        RoutePath {
+            arc: ArcId::from(arc),
+            hops: hops
+                .into_iter()
+                .map(|coord| Hop {
+                    arc: ArcId::from(arc),
+                    coord,
+                })
+                .collect(),
+            cost: Cost::Finite(cost),
+            nodes_inside: 1,
+        }
+    }
+
+    #[test]
+    fn direct_hop_link_skips_cheaper_multihop_path_to_different_relay() {
+        let registry = LinkRegistry::default();
+        let target_hc = HCoord::new(0, 4);
+        let relay_hc = HCoord::new(0, 3);
+        let relay_link = registry.link_for_neighbour(
+            ntk_neighborhood::NodeId::from_raw(101).unwrap(),
+            "aa:bb:cc:00:00:03",
+            "eth0",
+        );
+        let target_link = registry.link_for_neighbour(
+            ntk_neighborhood::NodeId::from_raw(102).unwrap(),
+            "aa:bb:cc:00:00:04",
+            "eth0",
+        );
+        registry.set_qspn_arc(relay_link, ArcId::from(10));
+        registry.set_qspn_arc(target_link, ArcId::from(20));
+
+        let snapshot = RouteSnapshot {
+            levels: vec![vec![RouteEntry {
+                destination: target_hc,
+                paths: vec![
+                    route_path(10, vec![relay_hc, target_hc], 5),
+                    route_path(20, vec![target_hc], 50),
+                ],
+            }]],
+        };
+
+        assert_eq!(
+            first_hop_link(&snapshot, &registry, target_hc, None),
+            Some(relay_link)
+        );
+        assert_eq!(
+            direct_hop_link(&snapshot, &registry, target_hc),
+            Some(target_link)
+        );
+
+        let multihop_only = RouteSnapshot {
+            levels: vec![vec![RouteEntry {
+                destination: target_hc,
+                paths: vec![route_path(10, vec![relay_hc, target_hc], 5)],
+            }]],
+        };
+        assert_eq!(direct_hop_link(&multihop_only, &registry, target_hc), None);
     }
 }

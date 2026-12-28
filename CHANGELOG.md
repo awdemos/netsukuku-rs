@@ -20,6 +20,17 @@ released in lockstep, so they always share a version even when only some of them
 
 ### Fixed
 
+- **PeerServices `dial` sent originator callbacks to a first-hop relay instead of the target**
+  (`crates/ntkd/src/node/adapters.rs`): `RoutingEnvAdapter::dial` resolved targets via
+  `stub_toward` -> `first_hop_link`, which returns the first arc of QSPN's cheapest path. For a
+  multi-hop preferred path that is an intermediate neighbor's link, so servant callbacks
+  (`get_request`, `set_response`, ...) were delivered to the neighbor's own `Peers` actor, whose
+  local `waiting` map did not contain `msg_id`: `get_request` failed immediately with
+  `UnknownMessage` and `set_response` was silently ignored. `contact_peer` then timed out on
+  otherwise healthy nodes and ANDNA `replicate` collected only partial replicas. `dial` now
+  resolves only a direct one-hop path to the target and otherwise returns `None` instead of
+  misaddressing the callback.
+
 - **Configurable ANDNA and PeerServices timing overrides for higher-latency links**:
   `ntkd` config now accepts optional `[andna]` (`replication_factor`, `call_timeout_ms`) and
   `[peerservices]` (`min_timeout_ms`, `routing_timeout_small_ms`) tables, and `ntk-mesh` exposes
