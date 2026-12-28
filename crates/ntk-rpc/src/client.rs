@@ -242,7 +242,12 @@ async fn dial(
     let stream = tokio::time::timeout(call_timeout, connect)
         .await
         .map_err(|_elapsed| RpcError::Timeout)?;
-    stream.map_err(RpcError::Io)
+    let stream = stream.map_err(RpcError::Io)?;
+    // Server-accepted sockets already set TCP_NODELAY (`crate::server`); clients must match.
+    // With Nagle on, `NoiseStream::poll_flush` issuing successive chunk writes stalls each
+    // partial segment behind a 40 ms delayed ACK, compounding RPC round-trip latency.
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 async fn run_actor<S>(
@@ -438,5 +443,22 @@ impl RpcClient for TcpRpcClient {
                 Ok(Ok(result)) => result,
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dialed_client_socket_disables_nagle() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let stream = dial(addr, None, std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(stream.nodelay().unwrap());
+        accept.await.unwrap();
     }
 }

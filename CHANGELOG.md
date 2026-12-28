@@ -20,6 +20,14 @@ released in lockstep, so they always share a version even when only some of them
 
 ### Fixed
 
+- **Client RPC sockets kept Nagle enabled and a single gather timeout tore down QSPN arcs**:
+  `ntk-rpc`'s client `dial` never set `TCP_NODELAY` (the server side did), so multi-chunk
+  `NoiseStream` flushes stalled behind delayed ACKs. Client sockets now set `TCP_NODELAY`.
+  Separately, `ntk-qspn`'s `handle_gather_complete` removed an Established arc (`bad_link`
+  teardown) on any `get_full_etp` failure including a single 10 s `RpcError::Timeout`; it now
+  keeps the arc on `Timeout` and lets the neighborhood's multi-strike `nop` liveness check own
+  dead-link removal. Non-timeout failures still remove the arc.
+
 - **Multi-level `replicate` excluded every node after a local first replica**: when replica #1
   answered locally, `replicate` set `exclude_my_gnode = Some(levels - 1)`, which fed
   `all_gnodes_up_to_lvl` a non-zero level and produced every level-0 sibling coordinate in
