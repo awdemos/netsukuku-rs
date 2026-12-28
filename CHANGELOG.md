@@ -20,6 +20,19 @@ released in lockstep, so they always share a version even when only some of them
 
 ### Fixed
 
+- **`NoiseStream` stranded coalesced transport frames and rejected large writes**
+  (`crates/ntk-rpc/src/noise.rs`): `poll_read` only called `pump()` after a fresh socket
+  read, so when TCP coalesced two or more encrypted frames into one read, every frame
+  after the first sat in `self.raw` undecrypted until unrelated later traffic happened to
+  arrive. Live meshes running `encryption = "noise-ik"` showed multi-second stalls on
+  `PeersForwardPeerMessage` and QSPN `get_full_etp` (arcs dropped on the 10 s RPC timeout,
+  ANDNA `contact_peer` timing out at 700 ms per hop so records replicated locally only).
+  `poll_read` now drains already-buffered raw frames before polling the socket again.
+  `poll_write` also sealed an entire `Framed` write buffer as one Noise message, failing
+  above snow's 65,519-byte plaintext limit; it now splits writes into <=65,519-byte chunks.
+  Regression tests cover coalesced frames without further socket writes, writes above
+  65,519 bytes, and a notify/call burst over encrypted loopback TCP.
+
 - **ANDNA registrations stopped replicating at the first routing failure**:
   `Handle::replicate` (peerservices) broke out of the replica loop on the first
   `ContactPeerError`, mirroring upstream's `next_replica` abort-on-first-error
