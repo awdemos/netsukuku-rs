@@ -222,3 +222,91 @@ async fn server_kills_a_peer_that_asserts_a_different_static() {
     cancel.cancel();
     task.await.expect("server joins");
 }
+
+#[tokio::test]
+async fn noise_server_delivers_notify_bursts_and_concurrent_calls_without_stall() {
+    use tokio::sync::mpsc;
+
+    let server_id = identity(11);
+    let client_id = identity(12);
+    let server = TcpServer::bind("127.0.0.1:0".parse().unwrap(), 1 << 20)
+        .await
+        .expect("bind");
+    let addr = server.local_addr().expect("local_addr");
+    let server = server.with_noise(server_id.clone());
+    let cancel = CancellationToken::new();
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<bool>();
+    let handler = Arc::new(FnHandler(
+        move |_c: CallerContext, _u: TypedValue, call: MethodCall, _auth: Option<Auth>| {
+            let tx = tx.clone();
+            async move {
+                let val = match call.call {
+                    Some(Call::NeighborhoodCanYouExport(v)) => v,
+                    _ => false,
+                };
+                let _ = tx.send(val);
+                Ok(ResponsePayload {
+                    value: Some(Value::Boolean(val)),
+                })
+            }
+        },
+    ));
+    let task = tokio::spawn(server.serve(handler, cancel.clone()));
+
+    let client = TcpRpcClient::connect_noise(
+        addr,
+        None,
+        1 << 20,
+        Duration::from_secs(5),
+        &client_id,
+        &server_id.public(),
+    )
+    .await
+    .expect("noise connect");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for i in 0..24u32 {
+            client
+                .notify(
+                    caller(),
+                    TypedValue::new("t", Vec::new()),
+                    MethodCall {
+                        call: Some(Call::NeighborhoodCanYouExport(i % 2 == 0)),
+                    },
+                )
+                .await
+                .expect("notify send");
+        }
+        let calls: Vec<_> = (0..8u32)
+            .map(|i| {
+                client.call(
+                    caller(),
+                    TypedValue::new("t", Vec::new()),
+                    MethodCall {
+                        call: Some(Call::NeighborhoodCanYouExport(i % 2 == 0)),
+                    },
+                )
+            })
+            .collect();
+        let results = futures::future::join_all(calls).await;
+        for r in results {
+            assert!(r.expect("call").value.is_some());
+        }
+    })
+    .await
+    .expect("burst of calls must not time out");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut count = 0;
+        while count < 32 {
+            rx.recv().await.expect("handler notification");
+            count += 1;
+        }
+    })
+    .await
+    .expect("all 32 handler invocations must arrive without waiting on new traffic");
+
+    cancel.cancel();
+    task.await.unwrap();
+}

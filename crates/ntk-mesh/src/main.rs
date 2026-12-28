@@ -150,6 +150,24 @@ struct Args {
     #[arg(long, default_value = "20,40")]
     arc_monitor_interval_ms: String,
 
+    /// Optional ANDNA replication factor override (default: ntkd's `7`). Lower than node count avoids
+    /// exhausting the mesh on every registration when q > N.
+    #[arg(long)]
+    andna_replication_factor: Option<u32>,
+
+    /// Optional ANDNA RPC `call_timeout` override in ms (default: ntkd's 5000).
+    #[arg(long)]
+    andna_call_timeout_ms: Option<u64>,
+
+    /// Optional PeerServices `min_timeout` floor in ms (default: ntkd's 500). Adds to
+    /// `routing_timeout_small_ms` to form the per-hop routing budget.
+    #[arg(long)]
+    peers_min_timeout_ms: Option<u64>,
+
+    /// Optional PeerServices `routing_timeout_small` in ms (default: ntkd's 200).
+    #[arg(long)]
+    routing_timeout_small_ms: Option<u64>,
+
     /// VXLAN endpoint of the *peer* host: turns the bridge into an overlay so the mesh spans two
     /// machines (each side points this at the other, with disjoint `--position-offset` ranges).
     /// The tunnel is unicast UDP with `l2miss` flooding — broadcast and unknown-destination
@@ -476,6 +494,29 @@ fn position_for(idx: usize, gsizes: &[u32]) -> Vec<u32> {
     pos
 }
 
+fn tunables_toml(args: &Args) -> String {
+    let mut out = String::new();
+    if args.andna_replication_factor.is_some() || args.andna_call_timeout_ms.is_some() {
+        out.push_str("\n[andna]\n");
+        if let Some(q) = args.andna_replication_factor {
+            out.push_str(&format!("replication_factor = {q}\n"));
+        }
+        if let Some(ms) = args.andna_call_timeout_ms {
+            out.push_str(&format!("call_timeout_ms = {ms}\n"));
+        }
+    }
+    if args.peers_min_timeout_ms.is_some() || args.routing_timeout_small_ms.is_some() {
+        out.push_str("\n[peerservices]\n");
+        if let Some(ms) = args.peers_min_timeout_ms {
+            out.push_str(&format!("min_timeout_ms = {ms}\n"));
+        }
+        if let Some(ms) = args.routing_timeout_small_ms {
+            out.push_str(&format!("routing_timeout_small_ms = {ms}\n"));
+        }
+    }
+    out
+}
+
 fn write_config(spec: &NodeSpec, args: &Args) -> Result<()> {
     let gsizes = parse_gsizes(&args.gsizes)
         .with_context(|| format!("parsing --gsizes {:?}", args.gsizes))?;
@@ -537,6 +578,7 @@ fn write_config(spec: &NodeSpec, args: &Args) -> Result<()> {
         arc_min,
         arc_max,
     );
+    let text = format!("{text}{}", tunables_toml(args));
     std::fs::write(&spec.config_path, text)
         .with_context(|| format!("writing config {}", spec.config_path.display()))?;
     Ok(())
@@ -731,5 +773,43 @@ mod tests {
             assert!(seen.insert(tmp));
             assert!(seen.insert(root));
         }
+    }
+
+    #[test]
+    fn tunables_flags_emit_toml_accepted_by_ntkd_config() {
+        let args = Args::parse_from([
+            "ntk-mesh",
+            "--andna-replication-factor",
+            "5",
+            "--andna-call-timeout-ms",
+            "8000",
+            "--peers-min-timeout-ms",
+            "1200",
+            "--routing-timeout-small-ms",
+            "1200",
+        ]);
+        let text = format!(
+            "gsizes = [8,2,2,2]\nnics = [\"eth0\"]\nport = 269\ninitial_position = [2,0,0,0]\n{}{}",
+            "\n[neighborhood_timing]\nradar_interval_ms = 5000\narc_monitor_min_ms = 10000\narc_monitor_max_ms = 15000\n",
+            tunables_toml(&args)
+        );
+        let cfg = ntkd::kernel::config::NtkdConfig::from_str(&text).unwrap();
+        let tun = cfg.service_tunables();
+        assert_eq!(tun.andna.replication_factor, 5);
+        assert_eq!(
+            tun.andna.call_timeout,
+            std::time::Duration::from_millis(8000)
+        );
+        assert_eq!(
+            tun.peers_min_timeout,
+            Some(std::time::Duration::from_millis(1200))
+        );
+        assert_eq!(
+            tun.peers_routing_timeout_small,
+            Some(std::time::Duration::from_millis(1200))
+        );
+
+        let bare = Args::parse_from(["ntk-mesh"]);
+        assert!(tunables_toml(&bare).is_empty());
     }
 }

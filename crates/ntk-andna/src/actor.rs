@@ -393,6 +393,12 @@ impl Handle {
     /// reached; [`AndnaError::CounterDenied`] if the registrant's 256-hostname cap is exhausted;
     /// [`AndnaError::Rejected`] if the hash-node declined the registration (collision, stale
     /// sequence, ...).
+    ///
+    /// Replication can land on fewer than [`Config::replication_factor`] nodes when routing is
+    /// partially exhausted (e.g. participant maps still converging after a mesh restart). ANDNA
+    /// records have no anti-entropy repair, so a partially replicated registration stays
+    /// partial until the next register/renew re-replicates it; such outcomes are logged at
+    /// `warn` level rather than failed, since the first replica did accept the record.
     pub async fn register(&self, req: RegisterRequest) -> Result<RegisterOutcome, AndnaError> {
         req.verify().map_err(|_| AndnaError::InvalidSignature)?;
         let topology = self.substrate.topology().clone();
@@ -443,6 +449,15 @@ impl Handle {
                 hostname = %req.hostname,
                 disagreeing,
                 "ntk-andna: replicas disagree with the first reply on this registration"
+            );
+        }
+        let collected = replies.len();
+        if (collected as u32) < self.config.replication_factor {
+            tracing::warn!(
+                hostname = %req.hostname,
+                collected,
+                replication_factor = self.config.replication_factor,
+                "ntk-andna: registration replicated to fewer nodes than the configured factor; failover redundancy stays reduced until a later registration or renewal re-replicates"
             );
         }
         outcome.map_err(AndnaError::Rejected)

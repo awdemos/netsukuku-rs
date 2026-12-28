@@ -39,6 +39,17 @@ use crate::tuple::{
     tuple_node_to_tuple_gnode, visible_by_someone_inside_my_gnode,
 };
 
+/// Backoff floor and maximum zero-progress grace window for [`Handle::replicate`] retries
+/// after `contact_peer` exhausts its routing avenues. Retries stop once `grace` elapses with
+/// no new replica (reset on every successful replica) or at the overall `deadline`, whichever
+/// comes first. Rationale: `NoParticipants` is also the normal outcome once every distinct
+/// participant on a small mesh has already been collected (meshes with fewer than `q` nodes),
+/// so retrying to the full multi-second overall deadline would stall every normal registration.
+/// A 500 ms floor prevents hot-spinning during the grace window while a short convergence gap
+/// heals. See `replicate`'s doc comment.
+const REPLICATE_EXHAUSTION_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+const REPLICATE_EXHAUSTION_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Terminal failure of a whole `contact_peer` call, once every routing avenue is exhausted
 /// (`PeersNoParticipantsInNetworkError`/`PeersDatabaseError`, `research/impl/vala/peerservices/
 /// message_routing.vala:267-276,312-322`). The three *retryable* signals that drive the routing
@@ -412,9 +423,23 @@ impl Handle {
     /// if the hash node dies (`begin_replica`/`next_replica`,
     /// `research/impl/vala/peerservices/databases.vala:246-292`). Each successive
     /// [`Handle::contact_peer`] call excludes every node already collected, so replicas are
-    /// always distinct. Stops early (with fewer than `q` replicas) if routing is exhausted —
-    /// mirrors upstream's `next_replica` returning `false` on
-    /// `PeersNoParticipantsInNetworkError`/`PeersDatabaseError`.
+    /// always distinct.
+    ///
+    /// **Deviation, deliberate**: upstream's `next_replica` aborts replica collection on the
+    /// *first* routing error (`research/impl/vala/peerservices/databases.vala:281-286`: a
+    /// `PeersNoParticipantsInNetworkError` or `PeersDatabaseError` from one `contact_peer`
+    /// returns `false`, ending the loop). This port instead retries a failed attempt after
+    /// `max(gateway_retry_backoff, 500ms)` for up to a 3 s zero-progress grace window (reset
+    /// on every new replica) and bounded by the overall `deadline`, rather than breaking on a
+    /// fixed tiny count that would expire in milliseconds. Rationale: participant maps converge
+    /// asynchronously after boot, and a registration inside that window replicated only to the
+    /// first-elected replica and never healed (ANDNA records have no anti-entropy repair). The
+    /// 3 s grace is kept short because `NoParticipants` also occurs normally once all distinct
+    /// participants on a small mesh (`< q`) have been collected, and the 500 ms backoff floor
+    /// prevents hot-looping during grace. `contact_peer` handles every per-peer transient
+    /// (timeout, `Failure`, `NonParticipant`, `Refuse`) internally by excluding that candidate
+    /// and re-electing, so an `Err` escaping it means the routing state is exhausted *for now*
+    /// and only time (new gossip) can change that.
     ///
     /// **Bounded wall clock, deliberate**: this loop is serial *by necessity* — each iteration
     /// depends on the previous one's `exclude_tuple_list` to keep replicas distinct, so it
@@ -442,6 +467,8 @@ impl Handle {
         // Set once this node itself has answered: the hash target resolved to us, so we are
         // replica #1 and every further iteration must route outward instead of re-electing us.
         let mut exclude_my_gnode: Option<usize> = None;
+        let mut consecutive_failures = 0usize;
+        let mut last_progress = start;
         while (replicas.len() as u32) < q {
             let Some(remaining) = deadline.checked_sub(start.elapsed()) else {
                 tracing::debug!(
@@ -476,12 +503,45 @@ impl Handle {
                     let self_positions = respondant.positions().is_empty()
                         || respondant.positions() == my_pos.as_slice();
                     if self_positions {
-                        exclude_my_gnode = Some(self.topology().levels().saturating_sub(1));
+                        // Self is a level-0 position. `all_gnodes_up_to_lvl` with `lvl > 0`
+                        // enumerates every level-0 sibling position as well, so passing
+                        // `levels - 1` here excluded the entire group rather than only us.
+                        exclude_my_gnode = Some(0);
                     }
                     exclude_tuple_list.push(tuple_node_to_tuple_gnode(&respondant));
                     replicas.push((response, respondant));
+                    consecutive_failures = 0;
+                    last_progress = Instant::now();
                 }
-                Ok(Err(_)) => break,
+                Ok(Err(err)) => {
+                    consecutive_failures += 1;
+                    let Some(remaining_after) = deadline.checked_sub(start.elapsed()) else {
+                        break;
+                    };
+                    let Some(remaining_grace) =
+                        REPLICATE_EXHAUSTION_GRACE.checked_sub(last_progress.elapsed())
+                    else {
+                        break;
+                    };
+                    if remaining_after.is_zero() || remaining_grace.is_zero() {
+                        break;
+                    }
+                    let backoff = self
+                        .config
+                        .gateway_retry_backoff
+                        .max(REPLICATE_EXHAUSTION_BACKOFF)
+                        .min(remaining_after.min(remaining_grace));
+                    tracing::debug!(
+                        ?p_id,
+                        ?err,
+                        collected = replicas.len(),
+                        q,
+                        consecutive_failures,
+                        ?backoff,
+                        "TRACE replicate: routing attempt failed, retrying after bounded backoff within overall deadline"
+                    );
+                    tokio::time::sleep(backoff).await;
+                }
                 Err(_) => {
                     tracing::debug!(
                         ?p_id,
@@ -987,7 +1047,7 @@ mod relay_tests {
 
 #[cfg(test)]
 mod bound_tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use ntk_common::{Naddr, Topology};
     use tokio_util::sync::CancellationToken;
@@ -1607,6 +1667,233 @@ mod bound_tests {
                 .iter()
                 .all(|(_, r)| r.positions() != my_positions.as_slice()),
             "the remaining replicas must be remote respondents"
+        );
+
+        cancel.cancel();
+        manager_task.await.unwrap();
+    }
+
+    /// Regression: on a multi-level topology, excluding self after the first replica answered
+    /// locally must exclude ONLY our own level-0 slot, never sibling positions in the group.
+    /// `all_gnodes_up_to_lvl` with `levels - 1` returned every level-0 position, starving
+    /// `approximate` of all remaining candidates (`NoParticipants`) and stranding ANDNA
+    /// records on whichever node happened to match the hash target locally.
+    #[tokio::test(start_paused = true)]
+    async fn replicate_escapes_self_in_multi_level_topology() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let topology = Topology::new([8, 2, 2, 2]).unwrap();
+        let stub = Arc::new(RemoteMarkerStub {
+            handle: std::sync::OnceLock::new(),
+            topology: topology.clone(),
+            calls: calls.clone(),
+        });
+        let env: Arc<dyn RoutingEnv> = Arc::new(MarkerGatewayEnv { stub: stub.clone() });
+        let my_pos = Naddr::new(topology.clone(), vec![2, 0, 0, 0]).unwrap();
+        let my_positions = my_pos.positions().to_vec();
+        let (manager, handle) = Manager::new(
+            topology.clone(),
+            my_pos,
+            env,
+            Config::default(),
+            topology.levels(),
+        );
+        stub.handle
+            .set(handle.clone())
+            .expect("set once, before use");
+        let cancel = CancellationToken::new();
+        let manager_task = tokio::spawn(manager.run(cancel.child_token()));
+
+        let p_id = ServiceId::new(1);
+        handle.register(Arc::new(MandatoryEcho { id: p_id })).await;
+
+        let target = TupleNode::new(topology.clone(), vec![2, 0, 0, 0]).unwrap();
+        let request = TypedValue::new("test.echo", b"local".to_vec());
+        let q = 6;
+        let replicas = handle
+            .replicate(p_id, target, request, Duration::from_millis(500), q)
+            .await;
+
+        assert_eq!(
+            replicas.len(),
+            q as usize,
+            "self plus five remote replicas must fill q"
+        );
+        assert!(
+            replicas[1..]
+                .iter()
+                .all(|(_, r)| r.positions() != my_positions.as_slice())
+        );
+        cancel.cancel();
+        manager_task.await.unwrap();
+    }
+
+    /// A [`RoutingEnv`] whose participant map can be flipped unreachable at will: while
+    /// `reachable` is false every non-self g-node reports `gnode_exists == false`, which makes
+    /// `approximate` fall back to self on the first attempt and return `None` (→
+    /// `ContactPeerError::NoParticipants`) on every attempt after self is excluded. This models
+    /// the live-mesh boot window where participant maps have not converged yet and routing state
+    /// genuinely cannot reach anyone but us.
+    struct FlakyExistsEnv {
+        reachable: Arc<AtomicBool>,
+        stub: Arc<RemoteMarkerStub>,
+        checks: Arc<AtomicUsize>,
+    }
+
+    impl RoutingEnv for FlakyExistsEnv {
+        fn gnode_exists(&self, _hc: HCoord) -> bool {
+            self.checks.fetch_add(1, Ordering::Relaxed);
+            self.reachable.load(Ordering::Relaxed)
+        }
+        fn gateway(
+            &self,
+            _hc: HCoord,
+            _failed: Option<&Arc<dyn PeersStub>>,
+        ) -> Option<Arc<dyn PeersStub>> {
+            Some(self.stub.clone())
+        }
+        fn dial(&self, _n: &TupleNode) -> Option<Arc<dyn PeersStub>> {
+            None
+        }
+        fn nodes_in_my_group(&self, _level: usize) -> usize {
+            5
+        }
+        fn neighbors(&self) -> Vec<Arc<dyn PeersStub>> {
+            Vec::new()
+        }
+    }
+
+    /// Pins the transient-exhaustion fix: a registration whose first replica lands on us, then
+    /// meets an unreachable participant map for two attempts, must retry after backoff and keep
+    /// collecting once the map converges, instead of breaking out on the first `Err` and
+    /// leaving the record on a single node (ANDNA has no anti-entropy repair, so a partial
+    /// replication never heals by itself). Pre-fix, `replicate` aborted at the first
+    /// `ContactPeerError` and only the self replica came back.
+    #[tokio::test(start_paused = true)]
+    async fn replicate_retries_past_transient_routing_exhaustion_and_keeps_collecting_replicas() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reachable = Arc::new(AtomicBool::new(false));
+        let topology = Topology::new([50]).unwrap();
+        let stub = Arc::new(RemoteMarkerStub {
+            handle: std::sync::OnceLock::new(),
+            topology: topology.clone(),
+            calls: calls.clone(),
+        });
+        let env: Arc<dyn RoutingEnv> = Arc::new(FlakyExistsEnv {
+            reachable: reachable.clone(),
+            stub: stub.clone(),
+            checks: Arc::new(AtomicUsize::new(0)),
+        });
+        let my_pos = Naddr::new(topology.clone(), vec![0]).unwrap();
+        let config = Config {
+            gateway_retry_backoff: Duration::from_millis(100),
+            ..Config::default()
+        };
+        let (manager, handle) =
+            Manager::new(topology.clone(), my_pos, env, config, topology.levels());
+        stub.handle
+            .set(handle.clone())
+            .expect("set once, before use");
+        let cancel = CancellationToken::new();
+        let manager_task = tokio::spawn(manager.run(cancel.child_token()));
+
+        let p_id = ServiceId::new(1);
+        handle.register(Arc::new(MandatoryEcho { id: p_id })).await;
+
+        // The participant map converges at virtual t=150ms: the self replica is collected at
+        // t=0, the first routing-exhaustion failure sleeps the 500ms floor (retrying at t=500ms),
+        // and the second attempt succeeds against the converged map.
+        let flipper = {
+            let reachable = reachable.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                reachable.store(true, Ordering::Relaxed);
+            })
+        };
+
+        let target = TupleNode::new(topology.clone(), vec![25]).unwrap();
+        let request = TypedValue::new("test.echo", b"early".to_vec());
+        let q = 3;
+        let replicas = handle
+            .replicate(p_id, target, request, Duration::from_millis(500), q)
+            .await;
+        flipper.await.unwrap();
+
+        assert_eq!(
+            replicas.len(),
+            q as usize,
+            "one self replica plus two remote replicas must fill q even though routing was \
+             exhausted for the first two attempts"
+        );
+        assert!(
+            replicas[1..]
+                .iter()
+                .all(|(_, r)| !r.positions().is_empty() && r.positions() != vec![0u32]),
+            "every non-self replica must be a remote respondent"
+        );
+
+        cancel.cancel();
+        manager_task.await.unwrap();
+    }
+
+    /// Loop-safety companion: when the participant map never converges (or a small mesh simply
+    /// has fewer than `q` distinct nodes), `replicate` stops after the bounded 3 s zero-progress
+    /// grace window rather than burning the full overall deadline or hot-looping on instant
+    /// `NoParticipants`. Uses virtual time (`start_paused = true`) so it runs in milliseconds.
+    #[tokio::test(start_paused = true)]
+    async fn replicate_bounds_zero_progress_retries_by_grace_without_hot_loops() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reachable = Arc::new(AtomicBool::new(false));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let topology = Topology::new([50]).unwrap();
+        let stub = Arc::new(RemoteMarkerStub {
+            handle: std::sync::OnceLock::new(),
+            topology: topology.clone(),
+            calls: calls.clone(),
+        });
+        let env: Arc<dyn RoutingEnv> = Arc::new(FlakyExistsEnv {
+            reachable: reachable.clone(),
+            stub: stub.clone(),
+            checks: checks.clone(),
+        });
+        let my_pos = Naddr::new(topology.clone(), vec![0]).unwrap();
+        let config = Config {
+            gateway_retry_backoff: Duration::from_millis(1),
+            ..Config::default()
+        };
+        let (manager, handle) =
+            Manager::new(topology.clone(), my_pos, env, config, topology.levels());
+        stub.handle
+            .set(handle.clone())
+            .expect("set once, before use");
+        let cancel = CancellationToken::new();
+        let manager_task = tokio::spawn(manager.run(cancel.child_token()));
+
+        let p_id = ServiceId::new(1);
+        handle.register(Arc::new(MandatoryEcho { id: p_id })).await;
+
+        // timeout_exec 10s gives an overall deadline of 40s, far above the 3s grace window:
+        // only the grace window can explain stopping near 3s.
+        let target = TupleNode::new(topology.clone(), vec![25]).unwrap();
+        let request = TypedValue::new("test.echo", b"doomed".to_vec());
+        let started = Instant::now();
+        let replicas = handle
+            .replicate(p_id, target, request, Duration::from_secs(10), 7)
+            .await;
+        let elapsed = started.elapsed();
+        let total_checks = checks.load(Ordering::Relaxed);
+
+        assert_eq!(
+            replicas.len(),
+            1,
+            "with routing never converging, only the self replica can exist"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(2900) && elapsed <= Duration::from_millis(3050),
+            "zero-progress retries must stop near the 3s grace window, got {elapsed:?}"
+        );
+        assert!(
+            total_checks > 0 && total_checks < 1500,
+            "500ms floor must bound retries during grace (no tight retry loop), got {total_checks} gnode checks"
         );
 
         cancel.cancel();

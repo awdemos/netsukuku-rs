@@ -139,6 +139,12 @@ pub struct NtkdConfig {
     /// test-only backdoor.
     #[serde(default)]
     neighborhood_timing: Option<NeighborhoodTimingConfig>,
+    /// Optional ANDNA service overrides (`[andna]`). `None` keeps `ntk_andna::Config::default`.
+    #[serde(default)]
+    andna: Option<AndnaServiceOverride>,
+    /// Optional PeerServices routing timeout overrides (`[peerservices]`). `None` keeps defaults.
+    #[serde(default)]
+    peerservices: Option<PeersServiceOverride>,
     /// Optional authoritative g-node position (innermost level first) pinning this identity to
     /// a known address instead of bootstrapping as its own network-of-one. `None` (the default)
     /// is the production negotiated path. Setting it is a *freeze* (mirrors
@@ -164,6 +170,26 @@ pub struct NtkdConfig {
 /// Millisecond-scale [`NeighborhoodTiming`] override, as written on disk. Plain `u64` millis
 /// (not `Duration`) because TOML has no duration type; [`NtkdConfig::neighborhood_timing`]
 /// does the conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub struct AndnaServiceOverride {
+    pub replication_factor: Option<u32>,
+    pub call_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub struct PeersServiceOverride {
+    pub min_timeout_ms: Option<u64>,
+    pub routing_timeout_small_ms: Option<u64>,
+}
+
+/// Resolved per-deployment ANDNA and PeerServices tunables derived from [`NtkdConfig`].
+#[derive(Debug, Clone, Copy)]
+pub struct ServiceTunables {
+    pub andna: ntk_andna::Config,
+    pub peers_min_timeout: Option<Duration>,
+    pub peers_routing_timeout_small: Option<Duration>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 pub struct NeighborhoodTimingConfig {
     /// Interval between `here_i_am` radar broadcasts on a monitored NIC, in ms.
@@ -271,6 +297,32 @@ impl NtkdConfig {
     /// Whether inbound RPCs lacking a valid authentication block must be rejected.
     pub fn require_auth(&self) -> bool {
         self.require_auth
+    }
+
+    /// Applies optional `[andna]` / `[peerservices]` overrides on top of crate defaults.
+    #[must_use]
+    pub fn service_tunables(&self) -> ServiceTunables {
+        let mut andna = ntk_andna::Config::default();
+        if let Some(a) = self.andna {
+            if let Some(q) = a.replication_factor {
+                andna.replication_factor = q;
+            }
+            if let Some(ms) = a.call_timeout_ms {
+                andna.call_timeout = Duration::from_millis(ms);
+            }
+        }
+        let (peers_min_timeout, peers_routing_timeout_small) = match self.peerservices {
+            Some(p) => (
+                p.min_timeout_ms.map(Duration::from_millis),
+                p.routing_timeout_small_ms.map(Duration::from_millis),
+            ),
+            None => (None, None),
+        };
+        ServiceTunables {
+            andna,
+            peers_min_timeout,
+            peers_routing_timeout_small,
+        }
     }
 
     /// The neighborhood's discovery timing: [`NtkdConfig::neighborhood_timing`]'s override when
@@ -454,6 +506,32 @@ mod tests {
         let config = NtkdConfig::from_str(VALID).expect("valid config parses");
         assert_eq!(config.node_key_path(), None);
         assert!(!config.require_auth());
+    }
+
+    #[test]
+    fn service_tunables_default_and_override() {
+        let base = "gsizes = [8, 2, 2, 2]\nnics = [\"eth0\"]\nport = 269\n";
+        let cfg = NtkdConfig::from_str(base).unwrap();
+        let tun = cfg.service_tunables();
+        assert_eq!(
+            tun.andna.replication_factor,
+            ntk_andna::Config::default().replication_factor
+        );
+        assert!(tun.peers_min_timeout.is_none());
+        assert!(tun.peers_routing_timeout_small.is_none());
+
+        let text = format!(
+            "{base}[andna]\nreplication_factor = 5\ncall_timeout_ms = 8000\n\n[peerservices]\nmin_timeout_ms = 1200\nrouting_timeout_small_ms = 1200\n"
+        );
+        let cfg = NtkdConfig::from_str(&text).unwrap();
+        let tun = cfg.service_tunables();
+        assert_eq!(tun.andna.replication_factor, 5);
+        assert_eq!(tun.andna.call_timeout, Duration::from_millis(8000));
+        assert_eq!(tun.peers_min_timeout, Some(Duration::from_millis(1200)));
+        assert_eq!(
+            tun.peers_routing_timeout_small,
+            Some(Duration::from_millis(1200))
+        );
     }
 
     #[test]

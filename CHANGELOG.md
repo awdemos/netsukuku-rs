@@ -20,6 +20,70 @@ released in lockstep, so they always share a version even when only some of them
 
 ### Fixed
 
+- **PeerServices `dial` sent originator callbacks to a first-hop relay instead of the target**
+  (`crates/ntkd/src/node/adapters.rs`): `RoutingEnvAdapter::dial` resolved targets via
+  `stub_toward` -> `first_hop_link`, which returns the first arc of QSPN's cheapest path. For a
+  multi-hop preferred path that is an intermediate neighbor's link, so servant callbacks
+  (`get_request`, `set_response`, ...) were delivered to the neighbor's own `Peers` actor, whose
+  local `waiting` map did not contain `msg_id`: `get_request` failed immediately with
+  `UnknownMessage` and `set_response` was silently ignored. `contact_peer` then timed out on
+  otherwise healthy nodes and ANDNA `replicate` collected only partial replicas. `dial` now
+  resolves only a direct one-hop path to the target and otherwise returns `None` instead of
+  misaddressing the callback.
+
+- **Configurable ANDNA and PeerServices timing overrides for higher-latency links**:
+  `ntkd` config now accepts optional `[andna]` (`replication_factor`, `call_timeout_ms`) and
+  `[peerservices]` (`min_timeout_ms`, `routing_timeout_small_ms`) tables, and `ntk-mesh` exposes
+  matching `--andna-replication-factor`, `--andna-call-timeout-ms`, `--peers-min-timeout-ms` and
+  `--routing-timeout-small-ms` flags written into per-node TOML. Defaults are unchanged when the
+  tables or flags are omitted. This lets deployments on jittery Wi-Fi or bridged links raise the
+  700 ms small-group hop budget and size ANDNA `replication_factor` to their node count without
+  editing crate defaults.
+
+- **Client RPC sockets kept Nagle enabled and a single gather timeout tore down QSPN arcs**:
+  `ntk-rpc`'s client `dial` never set `TCP_NODELAY` (the server side did), so multi-chunk
+  `NoiseStream` flushes stalled behind delayed ACKs. Client sockets now set `TCP_NODELAY`.
+  Separately, `ntk-qspn`'s `handle_gather_complete` removed an Established arc (`bad_link`
+  teardown) on any `get_full_etp` failure including a single 10 s `RpcError::Timeout`; it now
+  keeps the arc on `Timeout` and lets the neighborhood's multi-strike `nop` liveness check own
+  dead-link removal. Non-timeout failures still remove the arc.
+
+- **Multi-level `replicate` excluded every node after a local first replica**: when replica #1
+  answered locally, `replicate` set `exclude_my_gnode = Some(levels - 1)`, which fed
+  `all_gnodes_up_to_lvl` a non-zero level and produced every level-0 sibling coordinate in
+  addition to self. `approximate` then found no remaining candidates and returned
+  `NoParticipants` (`collected = 1`), so ANDNA names whose hash target elected the local node
+  replicated nowhere else and resolved empty from peers that did not hold them. Now passes
+  `Some(0)` to exclude only our own level-0 position, with a 4-level regression test.
+
+- **`NoiseStream` stranded coalesced transport frames and rejected large writes**
+  (`crates/ntk-rpc/src/noise.rs`): `poll_read` only called `pump()` after a fresh socket
+  read, so when TCP coalesced two or more encrypted frames into one read, every frame
+  after the first sat in `self.raw` undecrypted until unrelated later traffic happened to
+  arrive. Live meshes running `encryption = "noise-ik"` showed multi-second stalls on
+  `PeersForwardPeerMessage` and QSPN `get_full_etp` (arcs dropped on the 10 s RPC timeout,
+  ANDNA `contact_peer` timing out at 700 ms per hop so records replicated locally only).
+  `poll_read` now drains already-buffered raw frames before polling the socket again.
+  `poll_write` also sealed an entire `Framed` write buffer as one Noise message, failing
+  above snow's 65,519-byte plaintext limit; it now splits writes into <=65,519-byte chunks.
+  Regression tests cover coalesced frames without further socket writes, writes above
+  65,519 bytes, and a notify/call burst over encrypted loopback TCP.
+
+- **ANDNA registrations stopped replicating at the first routing failure**:
+  `Handle::replicate` (peerservices) broke out of the replica loop on the first
+  `ContactPeerError`, mirroring upstream's `next_replica` abort-on-first-error
+  (`databases.vala:281-286`). On a freshly restarted mesh, participant maps converge
+  asynchronously, so a registration issued inside that window landed on the single
+  first-elected replica; with ANDNA records having no anti-entropy repair, cross-node
+  resolves stayed empty until someone re-registered (observed live: register 1 min
+  after a 4-node mesh restart, resolve empty 10 min later on converged maps).
+  `replicate` now retries a failed attempt after a 500 ms backoff floor for up to
+  a 3 s zero-progress grace window (reset on each new replica) within the existing
+  overall deadline, so transient convergence gaps heal without hot-looping or
+  stalling normal registrations on meshes with fewer than `q` nodes. `ntk-andna`
+  also logs a `warn` when a registration replicated to fewer nodes than
+  `replication_factor`, so reduced failover redundancy is visible instead of silent.
+
 - **The coordinator dropped in-flight work at teardown** — `Manager::run`'s `select!`
   let the cancel arm win against a command already sent but not yet received, so a
   `spawn_background` propagation scheduled microseconds before cancel vanished with its

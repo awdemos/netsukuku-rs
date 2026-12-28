@@ -1380,6 +1380,12 @@ impl Actor {
 
     /// `revise_etp` + `update_map` + `update_clusters` over a gathered batch
     /// (`qspn.vala:860-902,1017-1060`), then forward if anything changed.
+    ///
+    /// **Deviation, deliberate**: a `RpcError::Timeout` from `get_full_etp` does not remove
+    /// the arc. Upstream removes on any fetch error, which turns one stalled RPC on a
+    /// jittery link into `bad_link` teardown, route withdrawal and a reconnect gather loop.
+    /// Link liveness is already owned by the neighborhood `nop` monitor's multi-strike
+    /// check; non-timeout failures and malformed ETPs still remove the arc here.
     fn handle_gather_complete(
         &mut self,
         a_changed: Option<ArcId>,
@@ -1394,6 +1400,14 @@ impl Actor {
             let etp = match result {
                 Ok(etp) => etp,
                 Err(e) => {
+                    if matches!(e, RpcError::Timeout) {
+                        warn!(
+                            ?e,
+                            ?arc,
+                            "gather_full_etp_set: arc timed out, keeping arc until liveness check"
+                        );
+                        continue;
+                    }
                     warn!(?e, ?arc, "gather_full_etp_set: arc failed");
                     self.do_remove_arc(arc, true);
                     continue;
@@ -2776,6 +2790,29 @@ mod arc_gather_debounce_tests {
             arc_gather_window: None,
         };
         (actor, stub, arc, cmd_rx)
+    }
+
+    #[tokio::test]
+    async fn gather_timeout_keeps_established_arc_but_connection_closed_removes_it() {
+        let (mut actor, _stub, arc, _cmd_rx) = debounced_actor(Duration::from_millis(100));
+        let mut events = actor.events_tx.subscribe();
+
+        actor.handle_gather_complete(None, Vec::new(), vec![(arc, Err(RpcError::Timeout))]);
+        assert!(actor.state.contains_arc(arc), "timeout must not remove arc");
+        assert!(
+            events.try_recv().is_err(),
+            "no ArcRemoved event may be emitted on a gather timeout"
+        );
+
+        actor.handle_gather_complete(
+            None,
+            Vec::new(),
+            vec![(arc, Err(RpcError::ConnectionClosed))],
+        );
+        assert!(
+            !actor.state.contains_arc(arc),
+            "non-timeout failure still removes arc"
+        );
     }
 
     async fn send_arc_changed(actor: &mut Actor, arc: ArcId, cost: Cost) {

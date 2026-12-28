@@ -234,6 +234,7 @@ const FRAME_LEN_BYTES: usize = 4;
 /// `max_frame_length`; this only has to clear handshake messages and one encoded
 /// envelope plus AEAD overhead, with room to spare.
 const MAX_FRAME: usize = 1 << 20;
+const MAX_NOISE_PLAINTEXT: usize = 65_535 - 16;
 
 async fn write_frame<S: AsyncWrite + Unpin>(sink: &mut S, body: &[u8]) -> Result<(), NoiseError> {
     let header = (body.len() as u32).to_be_bytes();
@@ -419,8 +420,25 @@ impl<S: AsyncRead + Unpin> AsyncRead for NoiseStream<S> {
                 this.plain.advance(n);
                 return std::task::Poll::Ready(Ok(()));
             }
-            if this.eof && this.raw.is_empty() {
-                return std::task::Poll::Ready(Ok(()));
+            if !this.raw.is_empty() {
+                if let Err(err) = this.pump() {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        err.to_string(),
+                    )));
+                }
+                if !this.plain.is_empty() {
+                    continue;
+                }
+            }
+            if this.eof {
+                if this.raw.is_empty() {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "connection closed mid Noise frame",
+                )));
             }
             let mut scratch = tokio::io::ReadBuf::new(&mut this.raw_scratch);
             match std::pin::Pin::new(&mut this.io).poll_read(cx, &mut scratch) {
@@ -460,19 +478,26 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for NoiseStream<S> {
         buf: &[u8],
     ) -> std::task::Poll<Result<usize, std::io::Error>> {
         let this = self.get_mut();
-        let mut sealed = vec![0u8; buf.len() + 32];
-        match this.transport.write_message(buf, &mut sealed) {
-            Ok(n) => {
-                sealed.truncate(n);
-                this.out.extend_from_slice(&(n as u32).to_be_bytes());
-                this.out.extend_from_slice(&sealed);
-                std::task::Poll::Ready(Ok(buf.len()))
+        for part in buf.chunks(MAX_NOISE_PLAINTEXT) {
+            if part.is_empty() {
+                continue;
             }
-            Err(err) => std::task::Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                NoiseError::Transport(err.to_string()).to_string(),
-            ))),
+            let mut sealed = vec![0u8; part.len() + 16];
+            match this.transport.write_message(part, &mut sealed) {
+                Ok(n) => {
+                    sealed.truncate(n);
+                    this.out.extend_from_slice(&(n as u32).to_be_bytes());
+                    this.out.extend_from_slice(&sealed);
+                }
+                Err(err) => {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        NoiseError::Transport(err.to_string()).to_string(),
+                    )));
+                }
+            }
         }
+        std::task::Poll::Ready(Ok(buf.len()))
     }
 
     fn poll_flush(
@@ -588,6 +613,73 @@ mod tests {
         buf[0] ^= 1;
         let mut out = vec![0u8; n];
         assert!(resp.read_message(&buf[..n], &mut out).is_err());
+    }
+
+    async fn transport_pair() -> (TransportState, TransportState) {
+        tokio::task::spawn_blocking(|| complete_handshake(&identity(1), &identity(2)).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn coalesced_noise_frames_all_read_without_further_socket_writes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut init_tx, resp_tx) = transport_pair().await;
+        let (mut wire_a, wire_b) = tokio::io::duplex(64 * 1024);
+
+        let payloads: [&[u8]; 3] = [b"first-envelope-frame", b"second-envelope-frame", b"third"];
+        let mut burst = Vec::new();
+        for payload in payloads {
+            let mut sealed = vec![0u8; payload.len() + 16];
+            let n = init_tx.write_message(payload, &mut sealed).unwrap();
+            sealed.truncate(n);
+            burst.extend_from_slice(&(n as u32).to_be_bytes());
+            burst.extend_from_slice(&sealed);
+        }
+        wire_a.write_all(&burst).await.unwrap();
+        wire_a.flush().await.unwrap();
+
+        let mut server = NoiseStream::new(wire_b, resp_tx, None);
+        for expected in payloads {
+            let mut got = vec![0u8; expected.len()];
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                server.read_exact(&mut got),
+            )
+            .await
+            .expect("every coalesced frame must be readable without new socket bytes")
+            .unwrap();
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn noise_stream_write_above_snow_message_limit_succeeds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (init_tx, resp_tx) = transport_pair().await;
+        let (wire_a, wire_b) = tokio::io::duplex(256 * 1024);
+        let mut client = NoiseStream::new(wire_a, init_tx, None);
+        let mut server = NoiseStream::new(wire_b, resp_tx, None);
+
+        let payload = vec![0x5Au8; 150_000];
+        let reader = tokio::spawn(async move {
+            let mut got = vec![0u8; payload.len()];
+            server.read_exact(&mut got).await.unwrap();
+            got
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            client.write_all(&vec![0x5Au8; 150_000]).await.unwrap();
+            client.flush().await.unwrap();
+        })
+        .await
+        .expect("write and flush should complete");
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), reader)
+            .await
+            .expect("reader should finish")
+            .unwrap();
+        assert_eq!(got, vec![0x5Au8; 150_000]);
     }
 
     #[test]
