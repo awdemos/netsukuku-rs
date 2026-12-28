@@ -783,6 +783,7 @@ async fn bootstrap_generation<K>(
     // `services::spawn` for origin-auth `Auth.noise_static` declarations.
     noise_static: Option<[u8; 32]>,
     require_auth: bool,
+    service_tunables: crate::kernel::config::ServiceTunables,
     // A retiring generation's exported Coordinator state, or `None` on a first boot. See
     // `services::spawn`'s own parameter doc; `migrate` captures this from the outgoing
     // generation *before* cancelling it, because `Handle::hand_off` on a dead actor
@@ -862,6 +863,7 @@ where
         signing_key,
         noise_static,
         require_auth,
+        service_tunables,
         coordinator_handoff,
         process,
     )
@@ -984,6 +986,7 @@ where
         _ => None,
     };
     let require_auth = config.require_auth();
+    let service_tunables = config.service_tunables();
     let kernel = KernelHandle(routing_kernel.clone());
     crate::kernel::preflight::check(&kernel).await?;
 
@@ -1052,6 +1055,7 @@ where
         signing_key.clone(),
         noise_static,
         require_auth,
+        service_tunables,
         // First generation of this process: no prior Coordinator state exists to inherit.
         None,
         Some(ProcessScope {
@@ -1114,6 +1118,7 @@ where
             signing_key,
             noise_static,
             require_auth,
+            service_tunables,
             table_allocator,
             hooking_retarget: generation.retarget,
             fatal: fatal.clone(),
@@ -1212,6 +1217,7 @@ struct SteadyStateCtx<K> {
     // `services::spawn` for origin-auth `Auth.noise_static` declarations.
     noise_static: Option<[u8; 32]>,
     require_auth: bool,
+    service_tunables: crate::kernel::config::ServiceTunables,
     /// Numbered routing-table/rule-priority pool for this process's identity generations,
     /// constructed once in [`run`] and kept for the process's whole life. The main identity's
     /// table/priority are always [`ntk_netlink::TableAllocator::main_table`]/`main_rule_priority`
@@ -1973,6 +1979,7 @@ where
         ctx.signing_key.clone(),
         ctx.noise_static,
         ctx.require_auth,
+        ctx.service_tunables,
         Some(coordinator_handoff.clone()),
         None,
     )
@@ -2022,6 +2029,7 @@ where
                 ctx.signing_key.clone(),
                 ctx.noise_static,
                 ctx.require_auth,
+                ctx.service_tunables,
                 Some(coordinator_handoff),
                 None,
             )

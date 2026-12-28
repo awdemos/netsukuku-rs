@@ -20,6 +20,15 @@ released in lockstep, so they always share a version even when only some of them
 
 ### Fixed
 
+- **Configurable ANDNA and PeerServices timing overrides for higher-latency links**:
+  `ntkd` config now accepts optional `[andna]` (`replication_factor`, `call_timeout_ms`) and
+  `[peerservices]` (`min_timeout_ms`, `routing_timeout_small_ms`) tables, and `ntk-mesh` exposes
+  matching `--andna-replication-factor`, `--andna-call-timeout-ms`, `--peers-min-timeout-ms` and
+  `--routing-timeout-small-ms` flags written into per-node TOML. Defaults are unchanged when the
+  tables or flags are omitted. This lets deployments on jittery Wi-Fi or bridged links raise the
+  700 ms small-group hop budget and size ANDNA `replication_factor` to their node count without
+  editing crate defaults.
+
 - **Client RPC sockets kept Nagle enabled and a single gather timeout tore down QSPN arcs**:
   `ntk-rpc`'s client `dial` never set `TCP_NODELAY` (the server side did), so multi-chunk
   `NoiseStream` flushes stalled behind delayed ACKs. Client sockets now set `TCP_NODELAY`.

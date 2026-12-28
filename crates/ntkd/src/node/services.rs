@@ -104,12 +104,22 @@ pub struct Services {
 /// well before `ArcPhase`/route churn would otherwise mask it, cheap enough (one no-op flood
 /// per locally-registered optional service when nothing changed) to run forever.
 #[must_use]
-fn peers_config(require_auth: bool) -> ntk_peerservices::Config {
-    ntk_peerservices::Config {
+fn peers_config(
+    require_auth: bool,
+    tunables: crate::kernel::config::ServiceTunables,
+) -> ntk_peerservices::Config {
+    let mut cfg = ntk_peerservices::Config {
         participation_reannounce_interval: Some(std::time::Duration::from_secs(300)),
         require_auth,
         ..ntk_peerservices::Config::default()
+    };
+    if let Some(v) = tunables.peers_min_timeout {
+        cfg.min_timeout = v;
     }
+    if let Some(v) = tunables.peers_routing_timeout_small {
+        cfg.routing_timeout_small = v;
+    }
+    cfg
 }
 
 /// This daemon's own [`ntk_coordinator::Config`]: upstream defaults except
@@ -183,6 +193,7 @@ pub async fn spawn(
     // `NtkdConfig::require_auth` — gates this generation's servant-side origin-auth
     // enforcement (`ntk_peerservices::Config::require_auth`).
     require_auth: bool,
+    service_tunables: crate::kernel::config::ServiceTunables,
     // A retiring generation's exported Coordinator state (`ntk_coordinator::Handle::hand_off`),
     // threaded into `ntk_coordinator::Manager::new`'s `handoff` parameter — the hand-off protocol
     // at `coord.vala:142-146`. `None` on a first boot, where there is nothing to inherit; `Some`
@@ -210,7 +221,7 @@ pub async fn spawn(
         topology.clone(),
         my_naddr.clone(),
         routing_env.clone(),
-        peers_config(require_auth),
+        peers_config(require_auth, service_tunables),
         retrieved_below_level,
     );
     let peers = match signing_key {
@@ -346,7 +357,7 @@ pub async fn spawn(
 
     // -- ANDNA (its `AndnaSubstrate` is already implemented for `ntk_peerservices::Handle`) --
     let substrate = Arc::new(peers.clone()) as Arc<dyn ntk_andna::AndnaSubstrate>;
-    let (andna_manager, andna) = ntk_andna::Manager::new(substrate, ntk_andna::Config::default());
+    let (andna_manager, andna) = ntk_andna::Manager::new(substrate, service_tunables.andna);
     tasks.spawn(andna_manager.run(cancel.child_token()));
     andna.register_services().await;
     // Nothing else in `ntk-andna` ever calls `purge_expired` on its own (that method's own
